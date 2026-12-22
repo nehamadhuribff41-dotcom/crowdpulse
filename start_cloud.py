@@ -12,6 +12,17 @@ if os.path.isdir(VENDOR_DIR) and VENDOR_DIR not in sys.path:
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# Cloud Run's minimal python313 image omits libsqlite3.so.0.
+# Shim stdlib sqlite3 with statically-linked pysqlite3-binary when present.
+try:
+    import sqlite3  # noqa: F401
+except ImportError:
+    import pysqlite3  # type: ignore[import-not-found]
+    import pysqlite3.dbapi2  # type: ignore[import-not-found]
+
+    sys.modules["sqlite3"] = pysqlite3
+    sys.modules["sqlite3.dbapi2"] = pysqlite3.dbapi2
+
 # When Streamlit is vendored via `pip --target ./vendor` (outside site-packages),
 # it defaults global.developmentMode=True, which forbids --server.port.
 # Disable it explicitly before importing Streamlit CLI.

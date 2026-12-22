@@ -6,7 +6,10 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import random
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    import pysqlite3 as sqlite3  # type: ignore[import-not-found,no-redef]
 from typing import Any, Optional
 
 import pandas as pd
