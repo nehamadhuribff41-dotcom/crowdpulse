@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import time
 import uuid
@@ -15,6 +16,7 @@ import streamlit as st
 
 from config.settings import (
     ALERT_WEBHOOK_URL,
+    CUSTOM_YOLO_MODEL_PATH,
     DEFAULT_CRITICAL_THRESHOLD,
     DEFAULT_RTSP_URL,
     DEFAULT_WARNING_THRESHOLD,
@@ -23,7 +25,9 @@ from config.settings import (
     FRAME_WIDTH,
     OUTPUTS_DIR,
     SAMPLES_DIR,
+    TRAINING_REPORT_PATH,
     UPLOADS_DIR,
+    YOLO_MODEL_NAME,
 )
 from config.venues import get_venue_presets, make_custom_grid_venue
 from core.alerts import build_incident_report_html
@@ -39,6 +43,8 @@ from core.ui_helpers import (
     plot_forecast_fan,
     plot_historical_zones,
     plot_inout_analytics,
+    plot_kaggle_calibration_curve,
+    plot_kaggle_model_comparison,
     plot_live_timeline,
     plot_location_occupancy_bars,
     plot_peak_hours_bars,
@@ -156,6 +162,17 @@ with st.sidebar:
     default_det_idx = 0 if source_mode == "Live Simulated CCTV" else (1 if source_mode == "Live Camera / RTSP" else 2)
     det_label = st.selectbox("Detection & Tracking Engine", list(detector_label_map.keys()), index=default_det_idx)
     detector_mode = detector_label_map[det_label]
+    yolo_weights_map = {f"Pretrained COCO ({YOLO_MODEL_NAME})": YOLO_MODEL_NAME}
+    if CUSTOM_YOLO_MODEL_PATH.exists():
+        yolo_weights_map["Kaggle Crowd/Head (Fine-Tuned)"] = str(CUSTOM_YOLO_MODEL_PATH)
+    yolo_weights_label = st.selectbox(
+        "YOLO Model Weights",
+        list(yolo_weights_map.keys()),
+        index=0,
+        disabled=(detector_mode != "yolo_bytetrack"),
+        help="Switch between pretrained COCO full-body person detection and the Kaggle fine-tuned crowd head detector.",
+    )
+    selected_yolo_model = yolo_weights_map[yolo_weights_label]
     conf_thresh = st.slider("YOLO Confidence Threshold", 0.15, 0.75, 0.30, 0.05)
 
     st.markdown("---")
@@ -234,7 +251,7 @@ with st.sidebar:
 # Initialize / sync pipeline & simulator
 # ---------------------------------------------------------------------------
 actual_detector_mode = "yolo_bytetrack" if detector_mode == "sim_gt" else detector_mode
-p_key = (selected_venue_id, actual_detector_mode, round(conf_thresh, 2), watch_th, warn_th, crit_th)
+p_key = (selected_venue_id, actual_detector_mode, selected_yolo_model, round(conf_thresh, 2), watch_th, warn_th, crit_th)
 if st.session_state["pipeline"] is None or st.session_state["pipeline_key"] != p_key:
     st.session_state["pipeline"] = CrowdPulsePipeline(
         venue=venue,
@@ -245,6 +262,7 @@ if st.session_state["pipeline"] is None or st.session_state["pipeline_key"] != p
         critical_threshold=float(crit_th),
         db=db,
         webhook_url=webhook_url.strip(),
+        yolo_model_name=selected_yolo_model,
     )
     st.session_state["pipeline_key"] = p_key
     st.session_state["venue_id"] = selected_venue_id
@@ -917,6 +935,82 @@ with tab_hist:
     if not sims_df.empty:
         st.markdown("#### Saved What-If Simulation Runs")
         st.dataframe(sims_df[["run_id", "ts_iso", "name", "venue_id", "peak_risk", "peak_density", "time_to_critical_sec", "avg_evac_sec"]], width="stretch", hide_index=True)
+
+    st.markdown("---")
+    st.markdown("### 🧠 Kaggle Trained Models & Benchmark Report")
+    if TRAINING_REPORT_PATH.exists():
+        krep = json.loads(TRAINING_REPORT_PATH.read_text())
+        yrep = krep.get("yolo_crowd_detector", {})
+        mrep = krep.get("mall_count_calibrator", {})
+        y_base = yrep.get("baseline_coco", {})
+        y_ft = yrep.get("finetuned_kaggle", {})
+        best_m_name = mrep.get("best_model", "")
+        best_m_label = best_m_name.replace("_", " ").title()
+        m_raw_t = mrep.get("models", {}).get("raw_yolov8n", {}).get("test", {})
+        m_best_t = mrep.get("models", {}).get(best_m_name, {}).get("test", {})
+
+        st.caption(
+            f"Trained on real public Kaggle datasets: **`{yrep.get('dataset_slug', '')}`** (YOLOv8n crowd/head detector) "
+            f"and **`{mrep.get('dataset_slug', '')}`** (CCTV crowd-count calibrator, chronological split)."
+        )
+        kc1, kc2, kc3, kc4 = st.columns(4)
+        with kc1:
+            st.markdown(
+                kpi_card(
+                    "YOLOv8n Crowd mAP@50",
+                    f"{y_ft.get('map50', 0):.3f}",
+                    f"vs {y_base.get('map50', 0):.3f} COCO baseline",
+                    "#00E5FF",
+                ),
+                unsafe_allow_html=True,
+            )
+        with kc2:
+            st.markdown(
+                kpi_card(
+                    "YOLO Val Count MAE",
+                    f"{y_ft.get('count_mae', 0):.2f}",
+                    f"vs {y_base.get('count_mae', 0):.2f} baseline ({yrep.get('split', {}).get('val_images', 0)} imgs)",
+                    "#10B981",
+                ),
+                unsafe_allow_html=True,
+            )
+        with kc3:
+            st.markdown(
+                kpi_card(
+                    f"Mall Test MAE ({best_m_label})",
+                    f"{m_best_t.get('mae', 0):.2f}",
+                    f"vs {m_raw_t.get('mae', 0):.2f} raw YOLOv8n",
+                    "#3B82F6",
+                ),
+                unsafe_allow_html=True,
+            )
+        with kc4:
+            st.markdown(
+                kpi_card(
+                    "Mall Test R² Score",
+                    f"{m_best_t.get('r2', 0):.3f}",
+                    f"MAPE: {m_best_t.get('mape_pct', 0):.1f}% on held-out frames",
+                    "#8B5CF6",
+                ),
+                unsafe_allow_html=True,
+            )
+
+        kp1, kp2 = st.columns(2)
+        with kp1:
+            st.plotly_chart(plot_kaggle_model_comparison(mrep), width="stretch")
+        with kp2:
+            st.plotly_chart(plot_kaggle_calibration_curve(mrep.get("test_curve", []), best_label=best_m_label), width="stretch")
+
+        y_img = Path(yrep.get("comparison_image", ""))
+        m_img = Path(mrep.get("sample_image", ""))
+        if y_img.exists() or m_img.exists():
+            ic1, ic2 = st.columns(2)
+            if y_img.exists():
+                ic1.image(str(y_img), caption="Kaggle Public Transport Crowd Dataset: Pretrained COCO vs Fine-Tuned YOLOv8n", width="stretch")
+            if m_img.exists():
+                ic2.image(str(m_img), caption="Kaggle Mall Dataset: Held-Out Test Frame Calibration Result", width="stretch")
+    else:
+        st.info("No Kaggle training report found yet. Run `python scripts/train_kaggle_models.py` to download the Kaggle datasets and train both models.")
 
 
 # =========================== TAB 6: ZONE COORDINATORS & DEVICES ===========================

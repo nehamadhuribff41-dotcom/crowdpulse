@@ -41,6 +41,21 @@ Copy `.env.example` to `.env` if you want to enable optional outbound alert inte
 - `CROWDPULSE_TELEGRAM_BOT_TOKEN` — Telegram bot token (use each coordinator's `chat_id` as endpoint)
 - `CROWDPULSE_DEFAULT_RTSP_URL` — default RTSP/HTTP camera stream
 
+## Kaggle Datasets & Trained Models
+
+Reproducibly download both public Kaggle crowd datasets, fine-tune **YOLOv8n** for dense crowd/head detection, and train/evaluate the **CCTV crowd-count calibrator** (`Ridge`, `Random Forest`, `Gradient Boosting` vs raw `YOLOv8n`):
+
+```bash
+python scripts/train_kaggle_models.py --yolo-epochs 8 --yolo-imgsz 416 --mall-stride 4
+```
+
+| Model | Kaggle Dataset | Split | Baseline → Trained |
+| :--- | :--- | :--- | :--- |
+| **YOLOv8n Crowd Head Detector** (`data/models/crowdpulse_kaggle_yolov8n.pt`) | `masum1834e/public-transport-crowd-counting` (285 imgs, 8,310 boxes) | Leak-free grouped 228/57 (48 val groups) | `mAP@50`: `0.001 → 0.549` · Count MAE: `16.98 → 5.02` (−70.4%) |
+| **Ridge Crowd-Count Calibrator** (`data/models/mall_count_calibrator.joblib`) | `chaozhuang/mall-dataset` (2,000 CCTV frames, 62,315 pedestrians) | Strict chronological (1–1400 / 1401–1700 / 1701–2000) | Test MAE: `14.04 → 2.35` (−83.3%) · `R²`: `−8.234 → 0.635` · MAPE: `7.28%` |
+
+Full machine-readable metrics live in [`reports/kaggle_training_report.json`](reports/kaggle_training_report.json) and render automatically in the **Historical Analytics** tab (and the fine-tuned YOLO weights appear in the sidebar **YOLO Model Weights** dropdown once trained).
+
 ## Tests
 
 ```bash

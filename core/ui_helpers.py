@@ -727,3 +727,92 @@ def plot_peak_hours_bars(hourly_df: pd.DataFrame) -> go.Figure:
     fig.update_layout(**layout)
     return fig
 
+
+def plot_kaggle_model_comparison(mall_report: dict) -> go.Figure:
+    fig = go.Figure()
+    models = mall_report.get("models", {})
+    best_name = mall_report.get("best_model", "")
+    if models:
+        label_map = {
+            "raw_yolov8n": "Raw YOLOv8n",
+            "ridge": "Ridge",
+            "random_forest": "Random Forest",
+            "gradient_boosting": "Gradient Boost",
+        }
+        names, maes, rmses, colors = [], [], [], []
+        for k, v in models.items():
+            names.append(label_map.get(k, k))
+            t = v.get("test", {})
+            maes.append(float(t.get("mae", 0.0)))
+            rmses.append(float(t.get("rmse", 0.0)))
+            colors.append("#00E5FF" if k == best_name else ("#F97316" if k == "raw_yolov8n" else "#3B82F6"))
+        fig.add_trace(
+            go.Bar(
+                name="Test MAE (people)",
+                x=names,
+                y=maes,
+                marker_color=colors,
+                text=[f"{m:.2f}" for m in maes],
+                textposition="auto",
+            )
+        )
+        fig.add_trace(
+            go.Bar(
+                name="Test RMSE (people)",
+                x=names,
+                y=rmses,
+                marker_color="#8B5CF6",
+                opacity=0.65,
+                text=[f"{r:.2f}" for r in rmses],
+                textposition="auto",
+            )
+        )
+    layout = _base_layout(title="Kaggle Mall Held-Out Test Error (Lower is Better)", height=300)
+    layout["barmode"] = "group"
+    layout["yaxis"]["title"] = "Count Error (people)"
+    layout["margin"] = dict(l=52, r=20, t=48, b=58)
+    layout["legend"] = dict(orientation="h", yanchor="top", y=-0.18, xanchor="center", x=0.5)
+    fig.update_layout(**layout)
+    return fig
+
+
+def plot_kaggle_calibration_curve(curve_rows: list[dict], best_label: str = "Calibrated ML") -> go.Figure:
+    fig = go.Figure()
+    if curve_rows:
+        frames = [r["frame"] for r in curve_rows]
+        fig.add_trace(
+            go.Scatter(
+                x=frames,
+                y=[r["ground_truth"] for r in curve_rows],
+                mode="lines",
+                name="Ground Truth",
+                line=dict(color="#10B981", width=2.4),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=frames,
+                y=[r["raw_yolo"] for r in curve_rows],
+                mode="lines",
+                name="Raw YOLOv8n",
+                line=dict(color="#F97316", width=1.8, dash="dot"),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=frames,
+                y=[r["calibrated"] for r in curve_rows],
+                mode="lines",
+                name=best_label,
+                line=dict(color="#00E5FF", width=2.2),
+            )
+        )
+    layout = _base_layout(title="Held-Out Mall CCTV Frames (1701–2000): Count Tracking", height=300)
+    layout["xaxis"]["title"] = "Video Frame #"
+    layout["yaxis"]["title"] = "People Count"
+    layout["margin"] = dict(l=52, r=20, t=48, b=60)
+    layout["legend"] = dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5)
+    fig.update_layout(**layout)
+    return fig
+
+

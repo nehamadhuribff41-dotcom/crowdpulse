@@ -12,12 +12,17 @@ UPLOADS_DIR = DATA_DIR / "uploads"
 OUTPUTS_DIR = DATA_DIR / "outputs"
 MODELS_DIR = DATA_DIR / "models"
 FACES_DIR = DATA_DIR / "faces"
+KAGGLE_DIR = DATA_DIR / "kaggle"
+REPORTS_DIR = BASE_DIR / "reports"
 
-for _d in (DATA_DIR, SAMPLES_DIR, UPLOADS_DIR, OUTPUTS_DIR, MODELS_DIR, FACES_DIR):
+for _d in (DATA_DIR, SAMPLES_DIR, UPLOADS_DIR, OUTPUTS_DIR, MODELS_DIR, FACES_DIR, KAGGLE_DIR, REPORTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 YUNET_MODEL_PATH = MODELS_DIR / "face_detection_yunet_2023mar.onnx"
 SFACE_MODEL_PATH = MODELS_DIR / "face_recognition_sface_2021dec.onnx"
+CUSTOM_YOLO_MODEL_PATH = MODELS_DIR / "crowdpulse_kaggle_yolov8n.pt"
+MALL_CALIBRATOR_PATH = MODELS_DIR / "mall_count_calibrator.joblib"
+TRAINING_REPORT_PATH = REPORTS_DIR / "kaggle_training_report.json"
 DB_PATH = Path(os.getenv("CROWDPULSE_DB_PATH", str(DATA_DIR / "crowdpulse.db")))
 YOLO_MODEL_NAME = os.getenv("CROWDPULSE_YOLO_MODEL", "yolov8n.pt")
 ALERT_WEBHOOK_URL = os.getenv("CROWDPULSE_ALERT_WEBHOOK_URL", "")

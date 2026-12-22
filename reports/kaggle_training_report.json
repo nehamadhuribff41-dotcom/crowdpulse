@@ -1,0 +1,593 @@
+{
+  "generated_at": "2026-12-22T05:05:46.867323+00:00",
+  "hardware": {
+    "device": "cpu",
+    "cpus": 4
+  },
+  "yolo_crowd_detector": {
+    "dataset_slug": "masum1834e/public-transport-crowd-counting",
+    "output_weights": "/home/antigravity/crowdpulse/data/models/crowdpulse_kaggle_yolov8n.pt",
+    "weights_size_mb": 6.17,
+    "epochs": 8,
+    "imgsz": 416,
+    "elapsed_sec": 263.4,
+    "split": {
+      "dataset_yaml": "/home/antigravity/crowdpulse/data/kaggle/yolo_crowd_ds/dataset.yaml",
+      "total_images": 285,
+      "total_boxes": 8310,
+      "train_images": 228,
+      "val_images": 57,
+      "train_boxes": 6644,
+      "val_boxes": 1666,
+      "groups_total": 220,
+      "groups_val": 48
+    },
+    "baseline_coco": {
+      "precision": 0.0137,
+      "recall": 0.0631,
+      "map50": 0.0011,
+      "map50_95": 0.0004,
+      "count_mae": 16.98,
+      "count_rmse": 23.33,
+      "mean_gt_count": 29.23,
+      "mean_pred_count": 12.35
+    },
+    "finetuned_kaggle": {
+      "precision": 0.6057,
+      "recall": 0.5063,
+      "map50": 0.549,
+      "map50_95": 0.1923,
+      "count_mae": 5.02,
+      "count_rmse": 7.15,
+      "mean_gt_count": 29.23,
+      "mean_pred_count": 25.33
+    },
+    "comparison_image": "/home/antigravity/crowdpulse/data/outputs/kaggle_yolo_predictions.jpg"
+  },
+  "mall_count_calibrator": {
+    "dataset_slug": "chaozhuang/mall-dataset",
+    "output_model": "/home/antigravity/crowdpulse/data/models/mall_count_calibrator.joblib",
+    "stride": 4,
+    "total_frames_used": 500,
+    "split": {
+      "train_frames": 350,
+      "val_frames": 75,
+      "test_frames": 75,
+      "policy": "chronological (1-1400 train, 1401-1700 val, 1701-2000 test)"
+    },
+    "ground_truth_stats": {
+      "min": 13,
+      "max": 53,
+      "mean": 31.16,
+      "std": 6.94,
+      "total_labeled_pedestrians": 62315
+    },
+    "feature_names": [
+      "yolo_count",
+      "yolo_conf_sum",
+      "yolo_area_ratio",
+      "yolo_persp_sum",
+      "fg_ratio",
+      "fg_persp_sum",
+      "fg_bottom_ratio",
+      "fg_top_ratio",
+      "edge_ratio",
+      "edge_persp_sum",
+      "grad_energy",
+      "blob_count"
+    ],
+    "best_model": "ridge",
+    "models": {
+      "raw_yolov8n": {
+        "val": {
+          "mae": 14.95,
+          "rmse": 15.44,
+          "r2": -5.5977,
+          "mape_pct": 42.9
+        },
+        "test": {
+          "mae": 14.04,
+          "rmse": 14.38,
+          "r2": -8.2344,
+          "mape_pct": 43.97
+        }
+      },
+      "ridge": {
+        "val": {
+          "mae": 2.41,
+          "rmse": 3.0,
+          "r2": 0.7514,
+          "mape_pct": 6.76
+        },
+        "test": {
+          "mae": 2.35,
+          "rmse": 2.86,
+          "r2": 0.6345,
+          "mape_pct": 7.28
+        }
+      },
+      "random_forest": {
+        "val": {
+          "mae": 2.77,
+          "rmse": 3.46,
+          "r2": 0.6685,
+          "mape_pct": 7.89
+        },
+        "test": {
+          "mae": 2.62,
+          "rmse": 3.3,
+          "r2": 0.5136,
+          "mape_pct": 8.07
+        }
+      },
+      "gradient_boosting": {
+        "val": {
+          "mae": 2.71,
+          "rmse": 3.25,
+          "r2": 0.708,
+          "mape_pct": 7.76
+        },
+        "test": {
+          "mae": 2.58,
+          "rmse": 3.21,
+          "r2": 0.5393,
+          "mape_pct": 7.94
+        }
+      }
+    },
+    "test_curve": [
+      {
+        "frame": 1701,
+        "ground_truth": 21.0,
+        "raw_yolo": 11.0,
+        "calibrated": 19.14
+      },
+      {
+        "frame": 1705,
+        "ground_truth": 26.0,
+        "raw_yolo": 16.0,
+        "calibrated": 24.17
+      },
+      {
+        "frame": 1709,
+        "ground_truth": 34.0,
+        "raw_yolo": 20.0,
+        "calibrated": 31.2
+      },
+      {
+        "frame": 1713,
+        "ground_truth": 29.0,
+        "raw_yolo": 23.0,
+        "calibrated": 33.26
+      },
+      {
+        "frame": 1717,
+        "ground_truth": 34.0,
+        "raw_yolo": 21.0,
+        "calibrated": 32.79
+      },
+      {
+        "frame": 1721,
+        "ground_truth": 38.0,
+        "raw_yolo": 21.0,
+        "calibrated": 31.09
+      },
+      {
+        "frame": 1725,
+        "ground_truth": 27.0,
+        "raw_yolo": 13.0,
+        "calibrated": 22.53
+      },
+      {
+        "frame": 1729,
+        "ground_truth": 32.0,
+        "raw_yolo": 20.0,
+        "calibrated": 32.97
+      },
+      {
+        "frame": 1733,
+        "ground_truth": 26.0,
+        "raw_yolo": 16.0,
+        "calibrated": 23.99
+      },
+      {
+        "frame": 1737,
+        "ground_truth": 28.0,
+        "raw_yolo": 15.0,
+        "calibrated": 26.26
+      },
+      {
+        "frame": 1741,
+        "ground_truth": 34.0,
+        "raw_yolo": 18.0,
+        "calibrated": 32.53
+      },
+      {
+        "frame": 1745,
+        "ground_truth": 34.0,
+        "raw_yolo": 20.0,
+        "calibrated": 31.37
+      },
+      {
+        "frame": 1749,
+        "ground_truth": 33.0,
+        "raw_yolo": 18.0,
+        "calibrated": 30.96
+      },
+      {
+        "frame": 1753,
+        "ground_truth": 30.0,
+        "raw_yolo": 19.0,
+        "calibrated": 30.33
+      },
+      {
+        "frame": 1757,
+        "ground_truth": 39.0,
+        "raw_yolo": 24.0,
+        "calibrated": 37.53
+      },
+      {
+        "frame": 1761,
+        "ground_truth": 37.0,
+        "raw_yolo": 22.0,
+        "calibrated": 34.58
+      },
+      {
+        "frame": 1765,
+        "ground_truth": 32.0,
+        "raw_yolo": 19.0,
+        "calibrated": 34.28
+      },
+      {
+        "frame": 1769,
+        "ground_truth": 35.0,
+        "raw_yolo": 15.0,
+        "calibrated": 29.74
+      },
+      {
+        "frame": 1773,
+        "ground_truth": 36.0,
+        "raw_yolo": 20.0,
+        "calibrated": 37.28
+      },
+      {
+        "frame": 1777,
+        "ground_truth": 32.0,
+        "raw_yolo": 17.0,
+        "calibrated": 33.31
+      },
+      {
+        "frame": 1781,
+        "ground_truth": 35.0,
+        "raw_yolo": 20.0,
+        "calibrated": 37.38
+      },
+      {
+        "frame": 1785,
+        "ground_truth": 36.0,
+        "raw_yolo": 20.0,
+        "calibrated": 35.08
+      },
+      {
+        "frame": 1789,
+        "ground_truth": 32.0,
+        "raw_yolo": 18.0,
+        "calibrated": 34.19
+      },
+      {
+        "frame": 1793,
+        "ground_truth": 34.0,
+        "raw_yolo": 19.0,
+        "calibrated": 40.15
+      },
+      {
+        "frame": 1797,
+        "ground_truth": 37.0,
+        "raw_yolo": 23.0,
+        "calibrated": 40.06
+      },
+      {
+        "frame": 1801,
+        "ground_truth": 37.0,
+        "raw_yolo": 22.0,
+        "calibrated": 39.6
+      },
+      {
+        "frame": 1805,
+        "ground_truth": 37.0,
+        "raw_yolo": 22.0,
+        "calibrated": 39.49
+      },
+      {
+        "frame": 1809,
+        "ground_truth": 45.0,
+        "raw_yolo": 19.0,
+        "calibrated": 38.35
+      },
+      {
+        "frame": 1813,
+        "ground_truth": 44.0,
+        "raw_yolo": 26.0,
+        "calibrated": 43.29
+      },
+      {
+        "frame": 1817,
+        "ground_truth": 32.0,
+        "raw_yolo": 17.0,
+        "calibrated": 29.46
+      },
+      {
+        "frame": 1821,
+        "ground_truth": 30.0,
+        "raw_yolo": 17.0,
+        "calibrated": 31.1
+      },
+      {
+        "frame": 1825,
+        "ground_truth": 32.0,
+        "raw_yolo": 16.0,
+        "calibrated": 32.84
+      },
+      {
+        "frame": 1829,
+        "ground_truth": 29.0,
+        "raw_yolo": 16.0,
+        "calibrated": 26.08
+      },
+      {
+        "frame": 1833,
+        "ground_truth": 40.0,
+        "raw_yolo": 18.0,
+        "calibrated": 35.32
+      },
+      {
+        "frame": 1837,
+        "ground_truth": 36.0,
+        "raw_yolo": 20.0,
+        "calibrated": 32.87
+      },
+      {
+        "frame": 1841,
+        "ground_truth": 37.0,
+        "raw_yolo": 20.0,
+        "calibrated": 35.01
+      },
+      {
+        "frame": 1845,
+        "ground_truth": 42.0,
+        "raw_yolo": 25.0,
+        "calibrated": 37.49
+      },
+      {
+        "frame": 1849,
+        "ground_truth": 42.0,
+        "raw_yolo": 30.0,
+        "calibrated": 40.89
+      },
+      {
+        "frame": 1853,
+        "ground_truth": 35.0,
+        "raw_yolo": 20.0,
+        "calibrated": 32.12
+      },
+      {
+        "frame": 1857,
+        "ground_truth": 33.0,
+        "raw_yolo": 19.0,
+        "calibrated": 34.87
+      },
+      {
+        "frame": 1861,
+        "ground_truth": 36.0,
+        "raw_yolo": 15.0,
+        "calibrated": 29.1
+      },
+      {
+        "frame": 1865,
+        "ground_truth": 30.0,
+        "raw_yolo": 18.0,
+        "calibrated": 27.62
+      },
+      {
+        "frame": 1869,
+        "ground_truth": 26.0,
+        "raw_yolo": 18.0,
+        "calibrated": 27.96
+      },
+      {
+        "frame": 1873,
+        "ground_truth": 29.0,
+        "raw_yolo": 11.0,
+        "calibrated": 23.38
+      },
+      {
+        "frame": 1877,
+        "ground_truth": 27.0,
+        "raw_yolo": 15.0,
+        "calibrated": 24.98
+      },
+      {
+        "frame": 1881,
+        "ground_truth": 30.0,
+        "raw_yolo": 16.0,
+        "calibrated": 28.47
+      },
+      {
+        "frame": 1885,
+        "ground_truth": 32.0,
+        "raw_yolo": 16.0,
+        "calibrated": 29.15
+      },
+      {
+        "frame": 1889,
+        "ground_truth": 30.0,
+        "raw_yolo": 13.0,
+        "calibrated": 26.56
+      },
+      {
+        "frame": 1893,
+        "ground_truth": 27.0,
+        "raw_yolo": 18.0,
+        "calibrated": 26.52
+      },
+      {
+        "frame": 1897,
+        "ground_truth": 30.0,
+        "raw_yolo": 16.0,
+        "calibrated": 29.14
+      },
+      {
+        "frame": 1901,
+        "ground_truth": 33.0,
+        "raw_yolo": 19.0,
+        "calibrated": 31.66
+      },
+      {
+        "frame": 1905,
+        "ground_truth": 28.0,
+        "raw_yolo": 16.0,
+        "calibrated": 28.43
+      },
+      {
+        "frame": 1909,
+        "ground_truth": 29.0,
+        "raw_yolo": 14.0,
+        "calibrated": 26.41
+      },
+      {
+        "frame": 1913,
+        "ground_truth": 35.0,
+        "raw_yolo": 20.0,
+        "calibrated": 32.19
+      },
+      {
+        "frame": 1917,
+        "ground_truth": 32.0,
+        "raw_yolo": 18.0,
+        "calibrated": 31.52
+      },
+      {
+        "frame": 1921,
+        "ground_truth": 35.0,
+        "raw_yolo": 16.0,
+        "calibrated": 30.2
+      },
+      {
+        "frame": 1925,
+        "ground_truth": 25.0,
+        "raw_yolo": 16.0,
+        "calibrated": 25.59
+      },
+      {
+        "frame": 1929,
+        "ground_truth": 29.0,
+        "raw_yolo": 17.0,
+        "calibrated": 27.38
+      },
+      {
+        "frame": 1933,
+        "ground_truth": 30.0,
+        "raw_yolo": 18.0,
+        "calibrated": 27.98
+      },
+      {
+        "frame": 1937,
+        "ground_truth": 29.0,
+        "raw_yolo": 13.0,
+        "calibrated": 23.65
+      },
+      {
+        "frame": 1941,
+        "ground_truth": 25.0,
+        "raw_yolo": 15.0,
+        "calibrated": 23.96
+      },
+      {
+        "frame": 1945,
+        "ground_truth": 27.0,
+        "raw_yolo": 15.0,
+        "calibrated": 26.38
+      },
+      {
+        "frame": 1949,
+        "ground_truth": 27.0,
+        "raw_yolo": 13.0,
+        "calibrated": 25.65
+      },
+      {
+        "frame": 1953,
+        "ground_truth": 32.0,
+        "raw_yolo": 20.0,
+        "calibrated": 32.79
+      },
+      {
+        "frame": 1957,
+        "ground_truth": 28.0,
+        "raw_yolo": 16.0,
+        "calibrated": 26.52
+      },
+      {
+        "frame": 1961,
+        "ground_truth": 29.0,
+        "raw_yolo": 18.0,
+        "calibrated": 29.21
+      },
+      {
+        "frame": 1965,
+        "ground_truth": 32.0,
+        "raw_yolo": 19.0,
+        "calibrated": 28.78
+      },
+      {
+        "frame": 1969,
+        "ground_truth": 25.0,
+        "raw_yolo": 13.0,
+        "calibrated": 25.34
+      },
+      {
+        "frame": 1973,
+        "ground_truth": 28.0,
+        "raw_yolo": 17.0,
+        "calibrated": 26.97
+      },
+      {
+        "frame": 1977,
+        "ground_truth": 30.0,
+        "raw_yolo": 18.0,
+        "calibrated": 28.98
+      },
+      {
+        "frame": 1981,
+        "ground_truth": 29.0,
+        "raw_yolo": 18.0,
+        "calibrated": 29.65
+      },
+      {
+        "frame": 1985,
+        "ground_truth": 36.0,
+        "raw_yolo": 21.0,
+        "calibrated": 32.47
+      },
+      {
+        "frame": 1989,
+        "ground_truth": 26.0,
+        "raw_yolo": 13.0,
+        "calibrated": 23.52
+      },
+      {
+        "frame": 1993,
+        "ground_truth": 28.0,
+        "raw_yolo": 13.0,
+        "calibrated": 24.8
+      },
+      {
+        "frame": 1997,
+        "ground_truth": 27.0,
+        "raw_yolo": 13.0,
+        "calibrated": 24.72
+      }
+    ],
+    "elapsed_sec": 37.0,
+    "sample_image": "/home/antigravity/crowdpulse/data/outputs/kaggle_mall_predictions.jpg"
+  }
+}

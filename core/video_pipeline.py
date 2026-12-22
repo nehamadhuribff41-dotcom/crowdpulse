@@ -15,6 +15,7 @@ from config.settings import (
     DEFAULT_WATCH_THRESHOLD,
     FRAME_HEIGHT,
     FRAME_WIDTH,
+    YOLO_MODEL_NAME,
 )
 from config.venues import VenuePreset
 from core.alerts import AlertEvent, AlertManager
@@ -60,9 +61,10 @@ class CrowdPulsePipeline:
         critical_threshold: float = DEFAULT_CRITICAL_THRESHOLD,
         db: Optional[CrowdDatabase] = None,
         webhook_url: str = "",
+        yolo_model_name: str = YOLO_MODEL_NAME,
     ):
         self.venue = venue
-        self.detector = CrowdDetector(mode=detector_mode, conf_threshold=conf_threshold)
+        self.detector = CrowdDetector(mode=detector_mode, model_name=yolo_model_name, conf_threshold=conf_threshold)
         self.density = DensityAnalyzer()
         self.movement = MovementAnalyzer()
         self.risk = RiskEngine()
