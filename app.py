@@ -1001,13 +1001,15 @@ with tab_hist:
         with kp2:
             st.plotly_chart(plot_kaggle_calibration_curve(mrep.get("test_curve", []), best_label=best_m_label), width="stretch")
 
-        y_img = Path(yrep.get("comparison_image", ""))
-        m_img = Path(mrep.get("sample_image", ""))
-        if y_img.exists() or m_img.exists():
+        y_raw_p = Path(yrep.get("comparison_image", ""))
+        m_raw_p = Path(mrep.get("sample_image", ""))
+        y_img = y_raw_p if y_raw_p.exists() else (OUTPUTS_DIR / y_raw_p.name if y_raw_p.name else Path(""))
+        m_img = m_raw_p if m_raw_p.exists() else (OUTPUTS_DIR / m_raw_p.name if m_raw_p.name else Path(""))
+        if (y_img.is_file()) or (m_img.is_file()):
             ic1, ic2 = st.columns(2)
-            if y_img.exists():
+            if y_img.is_file():
                 ic1.image(str(y_img), caption="Kaggle Public Transport Crowd Dataset: Pretrained COCO vs Fine-Tuned YOLOv8n", width="stretch")
-            if m_img.exists():
+            if m_img.is_file():
                 ic2.image(str(m_img), caption="Kaggle Mall Dataset: Held-Out Test Frame Calibration Result", width="stretch")
     else:
         st.info("No Kaggle training report found yet. Run `python scripts/train_kaggle_models.py` to download the Kaggle datasets and train both models.")

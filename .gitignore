@@ -20,9 +20,10 @@ data/uploads/
 data/outputs/
 data/real_cctv/
 
-# Raw Kaggle datasets & training scratch directories
+# Raw Kaggle datasets, Cloud Run vendored deps & training scratch directories
 data/kaggle/
 runs/
+vendor/
 
 # Large model weights (auto-downloaded via scripts/setup_models.py or trained via scripts/train_kaggle_models.py)
 *.pt

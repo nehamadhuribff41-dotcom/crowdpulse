@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Cloud Run entrypoint launching Streamlit on $PORT (default 8080)."""
+
+import os
+import sys
+
+# Ensure vendored packages and repo root are always importable
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+VENDOR_DIR = os.path.join(BASE_DIR, "vendor")
+if os.path.isdir(VENDOR_DIR) and VENDOR_DIR not in sys.path:
+    sys.path.insert(0, VENDOR_DIR)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+# When Streamlit is vendored via `pip --target ./vendor` (outside site-packages),
+# it defaults global.developmentMode=True, which forbids --server.port.
+# Disable it explicitly before importing Streamlit CLI.
+os.environ["STREAMLIT_GLOBAL_DEVELOPMENT_MODE"] = "false"
+
+from streamlit.web import cli as stcli
+
+
+def main() -> None:
+    port = str(int(os.environ.get("PORT", "8080")))
+    sys.argv = [
+        "streamlit",
+        "run",
+        os.path.join(BASE_DIR, "app.py"),
+        "--global.developmentMode=false",
+        f"--server.port={port}",
+        "--server.address=0.0.0.0",
+        "--server.headless=true",
+        "--server.enableCORS=false",
+        "--server.enableXsrfProtection=false",
+        "--browser.gatherUsageStats=false",
+    ]
+    raise SystemExit(stcli.main())
+
+
+if __name__ == "__main__":
+    main()

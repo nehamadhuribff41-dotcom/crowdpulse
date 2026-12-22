@@ -96,6 +96,9 @@ class BidirectionalPeopleCounter:
         self.crit_pct = crit_pct
 
         self._model = None
+        self._model_unavailable = False
+        self._mog2 = None
+        self._centroid_tracker = None
         self._last_side: dict[int, int] = {}  # track_id -> -1 | +1 (ignoring deadband 0)
         self._counted_in_ids: set[int] = set()
         self._counted_out_ids: set[int] = set()
@@ -113,10 +116,16 @@ class BidirectionalPeopleCounter:
         return max(0, self.baseline_occupancy + self.total_in - self.total_out)
 
     def _ensure_model(self):
+        if self._model_unavailable:
+            return None
         if self._model is None:
-            from ultralytics import YOLO
+            try:
+                from ultralytics import YOLO
 
-            self._model = YOLO(self.model_name)
+                self._model = YOLO(self.model_name)
+            except Exception:
+                self._model_unavailable = True
+                return None
         return self._model
 
     def reset(self) -> None:
@@ -292,27 +301,47 @@ class BidirectionalPeopleCounter:
             frame = frame_bgr.copy()
         h, w = frame.shape[:2]
 
-        # 1. Real YOLOv8n + ByteTrack person tracking
-        model = self._ensure_model()
-        res = model.track(
-            frame,
-            persist=True,
-            tracker="bytetrack.yaml",
-            classes=[0],
-            conf=self.conf_threshold,
-            iou=0.50,
-            imgsz=imgsz,
-            max_det=200,
-            verbose=False,
-        )[0]
-
+        # 1. YOLOv8n + ByteTrack person tracking (graceful OpenCV MOG2 fallback when ultralytics/PyTorch is absent)
         tracks: list[tuple[int, tuple[int, int, int, int], float]] = []
-        if res.boxes is not None and len(res.boxes) > 0:
-            xyxy = res.boxes.xyxy.cpu().numpy()
-            confs = res.boxes.conf.cpu().numpy()
-            ids = res.boxes.id.int().cpu().numpy() if res.boxes.id is not None else np.arange(1, len(xyxy) + 1)
-            for b, c, tid in zip(xyxy, confs, ids):
-                tracks.append((int(tid), (int(b[0]), int(b[1]), int(b[2]), int(b[3])), float(c)))
+        model = self._ensure_model()
+        if model is not None:
+            res = model.track(
+                frame,
+                persist=True,
+                tracker="bytetrack.yaml",
+                classes=[0],
+                conf=self.conf_threshold,
+                iou=0.50,
+                imgsz=imgsz,
+                max_det=200,
+                verbose=False,
+            )[0]
+            if res.boxes is not None and len(res.boxes) > 0:
+                xyxy = res.boxes.xyxy.cpu().numpy()
+                confs = res.boxes.conf.cpu().numpy()
+                ids = res.boxes.id.int().cpu().numpy() if res.boxes.id is not None else np.arange(1, len(xyxy) + 1)
+                for b, c, tid in zip(xyxy, confs, ids):
+                    tracks.append((int(tid), (int(b[0]), int(b[1]), int(b[2]), int(b[3])), float(c)))
+        else:
+            from core.detector import CentroidTracker
+
+            if self._mog2 is None:
+                self._mog2 = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=32, detectShadows=True)
+            if self._centroid_tracker is None:
+                self._centroid_tracker = CentroidTracker(max_disappeared=10, max_distance=55.0)
+            fg = self._mog2.apply(frame)
+            _, fg = cv2.threshold(fg, 200, 255, cv2.THRESH_BINARY)
+            fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+            fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            dets: list[tuple[int, int, int, int, float]] = []
+            for cnt in contours:
+                if cv2.contourArea(cnt) < 420:
+                    continue
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                dets.append((bx, by, bx + bw, by + bh, 0.70))
+            for tp in self._centroid_tracker.update(dets, timestamp=elapsed_sec):
+                tracks.append((tp.track_id, tp.bbox, tp.confidence))
 
         # 2. Optional simultaneous multi-face detection & consent-based recognition
         faces: list[DetectedFace] = []
@@ -413,22 +442,29 @@ class BidirectionalPeopleCounter:
 
 
 def encode_frames_h264(frames_bgr: list[np.ndarray], output_path, fps: float = 12.5) -> None:
-    """Encode BGR frames to browser-playable H.264 (yuv420p + faststart) MP4 via PyAV."""
-    import av
-
+    """Encode BGR frames to MP4 (H.264 via PyAV when installed, OpenCV mp4v fallback otherwise)."""
     if not frames_bgr:
         return
     h, w = frames_bgr[0].shape[:2]
-    container = av.open(str(output_path), mode="w")
-    stream = container.add_stream("libx264", rate=int(round(max(5, fps))))
-    stream.width = w
-    stream.height = h
-    stream.pix_fmt = "yuv420p"
-    stream.options = {"crf": "23", "preset": "fast", "movflags": "+faststart"}
-    for fr in frames_bgr:
-        rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
-        for pkt in stream.encode(av.VideoFrame.from_ndarray(rgb, format="rgb24")):
+    try:
+        import av
+
+        container = av.open(str(output_path), mode="w")
+        stream = container.add_stream("libx264", rate=int(round(max(5, fps))))
+        stream.width = w
+        stream.height = h
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"crf": "23", "preset": "fast", "movflags": "+faststart"}
+        for fr in frames_bgr:
+            rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+            for pkt in stream.encode(av.VideoFrame.from_ndarray(rgb, format="rgb24")):
+                container.mux(pkt)
+        for pkt in stream.encode():
             container.mux(pkt)
-    for pkt in stream.encode():
-        container.mux(pkt)
-    container.close()
+        container.close()
+    except ImportError:
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(output_path), fourcc, max(5.0, float(fps)), (w, h))
+        for fr in frames_bgr:
+            writer.write(fr)
+        writer.release()

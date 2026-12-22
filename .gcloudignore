@@ -1,0 +1,45 @@
+.git/
+.gitignore
+.env*
+.venv/
+venv/
+env/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+.next/cache/
+node_modules/.cache/
+.cache/
+.turbo/
+coverage/
+*.map
+*.d.ts
+*.tsbuildinfo
+
+# Never upload runtime databases, private coordinator state, face photos, or raw Kaggle data
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/faces/
+data/uploads/
+data/real_cctv/
+data/kaggle/
+runs/
+tests/
+scripts/make_demo_video.py
+scripts/make_live_cctv_demo.py
+scripts/make_updated_demo.py
+
+# Heavy PyTorch/YOLO weights excluded for Starter Tier --no-build
+*.pt
+data/models/crowdpulse_kaggle_yolov8n.pt
+data/models/face_recognition_sface_2021dec.onnx
+
+# Keep only the small Kaggle comparison JPEGs in data/outputs/
+data/outputs/*.mp4
+data/outputs/counted_*.mp4
+
+# Exclude large raw CCTV sample clips to keep upload fast and compact (keep synthetic samples + real concourse/street? Check size!)
+data/samples/counterflow_bottleneck.mp4
+data/samples/railway_footbridge_rush.mp4
