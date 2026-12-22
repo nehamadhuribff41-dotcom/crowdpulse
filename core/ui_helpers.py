@@ -816,3 +816,72 @@ def plot_kaggle_calibration_curve(curve_rows: list[dict], best_label: str = "Cal
     return fig
 
 
+def plot_predictive_horizons(pred_report) -> go.Figure:
+    """Plot Actual crowd count vs +5, +10, +15, +30 min predicted count with confidence band."""
+    fig = go.Figure()
+    labels = ["NOW (Actual)"] + [f"+{h.horizon_min}m" for h in pred_report.horizons]
+    x_pos = [0] + [h.horizon_min for h in pred_report.horizons]
+    y_mid = [float(pred_report.current_crowd)] + [float(h.predicted_crowd) for h in pred_report.horizons]
+    y_up = [float(pred_report.current_crowd)] + [float(h.upper_crowd) for h in pred_report.horizons]
+    y_lo = [float(pred_report.current_crowd)] + [float(h.lower_crowd) for h in pred_report.horizons]
+
+    # Confidence band
+    fig.add_trace(
+        go.Scatter(
+            x=x_pos + x_pos[::-1],
+            y=y_up + y_lo[::-1],
+            fill="toself",
+            fillcolor="rgba(0, 229, 255, 0.14)",
+            line=dict(color="rgba(0,0,0,0)"),
+            hoverinfo="skip",
+            name="Prediction Confidence Band",
+        )
+    )
+    # Predicted trajectory (dashed)
+    fig.add_trace(
+        go.Scatter(
+            x=x_pos,
+            y=y_mid,
+            mode="lines+markers+text",
+            line=dict(color="#00E5FF", width=2.6, dash="dash"),
+            marker=dict(size=9, color=["#10B981"] + [h.predicted_color for h in pred_report.horizons]),
+            text=[f"{int(round(pred_report.current_crowd))}"] + [f"{h.predicted_crowd:.0f}" for h in pred_report.horizons],
+            textposition="top center",
+            name="Predicted Crowd (Forecast)",
+        )
+    )
+    # Actual anchor marker
+    fig.add_trace(
+        go.Scatter(
+            x=[0],
+            y=[float(pred_report.current_crowd)],
+            mode="markers",
+            marker=dict(size=13, color="#10B981", line=dict(color="#FFFFFF", width=2)),
+            name="Actual Count (Current)",
+        )
+    )
+    # Capacity reference line
+    fig.add_hline(
+        y=pred_report.max_capacity * 0.85,
+        line_dash="dot",
+        line_color="#F97316",
+        annotation_text=f"Overcrowd Warning (85% = {int(pred_report.max_capacity * 0.85)})",
+        annotation_position="top right",
+        annotation_font=dict(color="#F97316", size=10),
+    )
+    layout = _base_layout(
+        title=f"Actual vs. Predicted Crowd Count (+5 to +30 min) — {pred_report.data_mode.replace('_', ' ')}",
+        height=320,
+    )
+    layout["xaxis"]["tickmode"] = "array"
+    layout["xaxis"]["tickvals"] = x_pos
+    layout["xaxis"]["ticktext"] = labels
+    layout["xaxis"]["title"] = "Horizon (Actual vs. Forecast)"
+    layout["yaxis"]["title"] = "People Count"
+    layout["margin"] = dict(l=52, r=24, t=48, b=66)
+    layout["legend"] = dict(orientation="h", yanchor="top", y=-0.24, xanchor="center", x=0.5)
+    fig.update_layout(**layout)
+    return fig
+
+
+

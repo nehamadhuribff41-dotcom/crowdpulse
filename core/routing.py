@@ -93,6 +93,119 @@ class SmartCrowdRouter:
             "target_risk": zone_reports[best_exit].risk_score if best_exit in zone_reports else 0.0,
         }
 
+    def get_exit_statuses(
+        self,
+        zone_reports: dict[str, ZoneRiskReport],
+        closed_zones: Optional[set[str]] = None,
+    ) -> list[dict]:
+        """Classify every venue emergency exit as OPEN, CONGESTED, OVERLOADED, or BLOCKED."""
+        closed = closed_zones or set()
+        statuses: list[dict] = []
+        for z in self.venue.zones:
+            if not z.is_exit:
+                continue
+            rep = zone_reports.get(z.zone_id)
+            density = rep.density_ppm2 if rep else 0.0
+            risk = rep.risk_score if rep else 0.0
+            count = rep.count if rep else 0
+            occ_pct = round((count / max(1, z.safe_capacity)) * 100.0, 1)
+            if z.zone_id in closed:
+                status, color = "BLOCKED", "#EF4444"
+            elif density >= 2.6 or risk >= 78 or occ_pct >= 100:
+                status, color = "OVERLOADED", "#EF4444"
+            elif density >= 1.6 or risk >= 55 or occ_pct >= 72:
+                status, color = "CONGESTED", "#F97316"
+            else:
+                status, color = "OPEN", "#10B981"
+            statuses.append(
+                {
+                    "exit_id": z.zone_id,
+                    "exit_name": z.name,
+                    "status": status,
+                    "color": color,
+                    "count": count,
+                    "safe_capacity": z.safe_capacity,
+                    "occupancy_pct": occ_pct,
+                    "density_ppm2": round(density, 2),
+                    "risk_score": round(risk, 1),
+                }
+            )
+        return sorted(statuses, key=lambda s: ({"OPEN": 0, "CONGESTED": 1, "OVERLOADED": 2, "BLOCKED": 3}[s["status"]], s["risk_score"]))
+
+    def find_alternative_routes(
+        self,
+        source_zone_id: str,
+        zone_reports: dict[str, ZoneRiskReport],
+        closed_zones: Optional[set[str]] = None,
+        k: int = 3,
+    ) -> list[dict]:
+        """Return up to k ranked exit routes (primary safest + alternative exits)."""
+        G = self.build_graph(zone_reports, closed_zones)
+        closed = closed_zones or set()
+        exits = [z.zone_id for z in self.venue.zones if z.is_exit and z.zone_id not in closed and z.zone_id != source_zone_id]
+        if not exits or source_zone_id not in G:
+            return []
+
+        routes: list[dict] = []
+        for ex in exits:
+            try:
+                path = nx.dijkstra_path(G, source_zone_id, ex, weight="weight")
+                cost = float(nx.dijkstra_path_length(G, source_zone_id, ex, weight="weight"))
+                dist_m = sum(float(G[u][v]["dist"]) for u, v in zip(path[:-1], path[1:]))
+                ex_rep = zone_reports.get(ex)
+                est_evac_sec = int(round((dist_m / 1.1) + (cost * 0.14)))
+                routes.append(
+                    {
+                        "path": path,
+                        "path_names": [self.zones[z].name for z in path],
+                        "target_exit": ex,
+                        "target_exit_name": self.zones[ex].name,
+                        "cost": round(cost, 1),
+                        "distance_m": round(dist_m, 1),
+                        "target_risk": round(ex_rep.risk_score, 1) if ex_rep else 0.0,
+                        "target_density": round(ex_rep.density_ppm2, 2) if ex_rep else 0.0,
+                        "est_evac_sec": est_evac_sec,
+                    }
+                )
+            except nx.NetworkXNoPath:
+                continue
+
+        routes.sort(key=lambda r: r["cost"])
+        for i, r in enumerate(routes):
+            r["rank_label"] = "PRIMARY SAFE ROUTE" if i == 0 else f"ALTERNATIVE #{i}"
+        return routes[:k]
+
+    def zone_evacuation_plan(
+        self,
+        zone_reports: dict[str, ZoneRiskReport],
+        closed_zones: Optional[set[str]] = None,
+    ) -> list[dict]:
+        """Build a zone-by-zone evacuation table with primary & backup exit routes."""
+        plan: list[dict] = []
+        closed = closed_zones or set()
+        for z in self.venue.zones:
+            rep = zone_reports.get(z.zone_id)
+            routes = self.find_alternative_routes(z.zone_id, zone_reports, closed_zones, k=2)
+            primary = routes[0] if routes else None
+            backup = routes[1] if len(routes) >= 2 else None
+            plan.append(
+                {
+                    "zone_id": z.zone_id,
+                    "zone_name": z.name,
+                    "role": "EXIT" if z.is_exit else ("ENTRY" if z.is_entry else "CORRIDOR"),
+                    "status": "BLOCKED" if z.zone_id in closed else (rep.risk_level if rep else "SAFE"),
+                    "count": rep.count if rep else 0,
+                    "density_ppm2": round(rep.density_ppm2, 2) if rep else 0.0,
+                    "risk_score": round(rep.risk_score, 1) if rep else 0.0,
+                    "primary_exit": primary["target_exit_name"] if primary else ("HOLD / THIS EXIT" if z.is_exit and z.zone_id not in closed else "NO PATH"),
+                    "primary_route": " -> ".join(primary["path"]) if primary else "-",
+                    "est_evac_sec": primary["est_evac_sec"] if primary else None,
+                    "backup_exit": backup["target_exit_name"] if backup else "-",
+                    "backup_route": " -> ".join(backup["path"]) if backup else "-",
+                }
+            )
+        return sorted(plan, key=lambda r: -r["risk_score"])
+
     def generate_recommendations(
         self,
         zone_reports: dict[str, ZoneRiskReport],

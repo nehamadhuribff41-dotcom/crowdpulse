@@ -229,6 +229,26 @@ class CrowdDatabase:
                     acked_at TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS emergency_incidents (
+                    incident_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    incident_type TEXT NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    zone_name TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    density_before REAL NOT NULL,
+                    density_during REAL NOT NULL,
+                    count_before INTEGER NOT NULL,
+                    count_during INTEGER NOT NULL,
+                    risk_score REAL NOT NULL,
+                    recommended_response TEXT NOT NULL,
+                    evacuation_route TEXT,
+                    status TEXT DEFAULT 'ACTIVE',
+                    data_mode TEXT DEFAULT 'DEMO_MODE',
+                    detected_at TEXT NOT NULL,
+                    updated_at TEXT
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_zone_metrics_session ON zone_metrics(session_id, elapsed_sec);
                 CREATE INDEX IF NOT EXISTS idx_telemetry_session ON telemetry_snapshots(session_id, elapsed_sec);
                 CREATE INDEX IF NOT EXISTS idx_alerts_session ON alerts(session_id, acknowledged);
@@ -237,6 +257,7 @@ class CrowdDatabase:
                 CREATE INDEX IF NOT EXISTS idx_crossings_loc_date ON crossing_events(location_id, date_bucket, hour_bucket);
                 CREATE INDEX IF NOT EXISTS idx_sightings_loc ON face_sightings(location_id, date_bucket);
                 CREATE INDEX IF NOT EXISTS idx_cap_alerts_ack ON capacity_alerts(location_id, acknowledged);
+                CREATE INDEX IF NOT EXISTS idx_incidents_status ON emergency_incidents(status, detected_at);
                 """
             )
 
@@ -1358,5 +1379,93 @@ class CrowdDatabase:
                 """,
                 rows,
             )
+
+    # ------------------------------------------------------------------
+    # Emergency Incidents (Smart Emergency Detection & PDF Reports)
+    # ------------------------------------------------------------------
+    def log_emergency_incident(
+        self,
+        session_id: str,
+        incident_type: str,
+        zone_id: str,
+        zone_name: str,
+        severity: str,
+        density_before: float,
+        density_during: float,
+        count_before: int,
+        count_during: int,
+        risk_score: float,
+        recommended_response: str,
+        evacuation_route: str = "-",
+        status: str = "ACTIVE",
+        data_mode: str = "DEMO_MODE",
+        detected_at: Optional[str] = None,
+    ) -> int:
+        ts = detected_at or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO emergency_incidents
+                (session_id, incident_type, zone_id, zone_name, severity,
+                 density_before, density_during, count_before, count_during,
+                 risk_score, recommended_response, evacuation_route, status,
+                 data_mode, detected_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    incident_type,
+                    zone_id,
+                    zone_name,
+                    severity,
+                    float(density_before),
+                    float(density_during),
+                    int(count_before),
+                    int(count_during),
+                    float(risk_score),
+                    recommended_response,
+                    evacuation_route,
+                    status,
+                    data_mode,
+                    ts,
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_emergency_incidents(
+        self,
+        status: Optional[str] = None,
+        limit: int = 80,
+    ) -> pd.DataFrame:
+        with self._connect() as conn:
+            if status:
+                return pd.read_sql_query(
+                    "SELECT * FROM emergency_incidents WHERE status = ? ORDER BY incident_id DESC LIMIT ?",
+                    conn,
+                    params=(status, limit),
+                )
+            return pd.read_sql_query(
+                "SELECT * FROM emergency_incidents ORDER BY incident_id DESC LIMIT ?",
+                conn,
+                params=(limit,),
+            )
+
+    def update_incident_status(self, incident_id: int, new_status: str) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE emergency_incidents SET status = ?, updated_at = ? WHERE incident_id = ?",
+                (new_status, ts, int(incident_id)),
+            )
+
+    def acknowledge_all_incidents(self) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE emergency_incidents SET status = 'ACKNOWLEDGED', updated_at = ? WHERE status = 'ACTIVE'",
+                (ts,),
+            )
+
 
 

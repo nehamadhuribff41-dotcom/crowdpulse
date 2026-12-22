@@ -23,6 +23,7 @@ from core.coordinators import CoordinatorManager, DispatchEvent
 from core.database import CrowdDatabase
 from core.density import DensityAnalyzer, ZoneDensity, draw_zone_overlays
 from core.detector import CrowdDetector, TrackedPerson
+from core.emergency_detector import EmergencyIncident, SmartEmergencyDetector
 from core.movement import MovementAnalyzer, ZoneMovement
 from core.risk_engine import RiskEngine, ZoneRiskReport
 from core.routing import SmartCrowdRouter
@@ -42,10 +43,16 @@ class FrameAnalysisResult:
     backend_used: str
     elapsed_sec: float
     coordinator_dispatches: list[DispatchEvent] = None  # type: ignore[assignment]
+    hotspots: list[dict] = None  # type: ignore[assignment]
+    new_incidents: list[EmergencyIncident] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.coordinator_dispatches is None:
             self.coordinator_dispatches = []
+        if self.hotspots is None:
+            self.hotspots = []
+        if self.new_incidents is None:
+            self.new_incidents = []
 
 
 class CrowdPulsePipeline:
@@ -76,6 +83,7 @@ class CrowdPulsePipeline:
             critical_threshold=critical_threshold,
             webhook_url=webhook_url,
         )
+        self.emergency_detector = SmartEmergencyDetector(db=db)
         self.coordinators = CoordinatorManager(db=db) if db is not None else None
         self.db = db
         self._last_db_log_ts = -999.0
@@ -90,6 +98,7 @@ class CrowdPulsePipeline:
         self.movement.reset()
         self.risk.reset()
         self.alerts.reset()
+        self.emergency_detector.reset()
         if self.coordinators is not None:
             self.coordinators.reset_state_tracker()
         self._last_db_log_ts = -999.0
@@ -108,6 +117,9 @@ class CrowdPulsePipeline:
         ground_truth_agents: Optional[list[dict]] = None,
         closed_zones: Optional[set[str]] = None,
         log_interval_sec: float = 1.5,
+        heatmap_style: str = "safety",
+        show_hotspots: bool = True,
+        data_mode: str = "DEMO_MODE",
     ) -> FrameAnalysisResult:
         # Resize to consistent processing frame
         if frame_bgr.shape[1] != FRAME_WIDTH or frame_bgr.shape[0] != FRAME_HEIGHT:
@@ -124,9 +136,10 @@ class CrowdPulsePipeline:
             ground_truth_agents=ground_truth_agents,
         )
 
-        # 2. Density estimation & KDE heatmap
+        # 2. Density estimation, KDE heatmap & hotspot detection
         density_grid = self.density.compute_heatmap_grid(people, w, h)
         buckets, zone_densities = self.density.assign_zones(people, self.venue, w, h)
+        hotspots = self.density.detect_hotspots(density_grid, buckets, self.venue, w, h)
 
         # 3. Movement pattern & ML anomaly detection
         zone_rects_norm = {z.zone_id: (z.x1, z.y1, z.x2, z.y2) for z in self.venue.zones}
@@ -145,9 +158,23 @@ class CrowdPulsePipeline:
 
         # 5. Smart crowd management routing & playbook recommendations
         recommendations, rec_by_zone = self.router.generate_recommendations(zone_reports, closed_zones=closed_zones)
+        routes_by_zone = {
+            zid: " -> ".join(self.router.find_safest_exit_route(zid, zone_reports, closed_zones)["path"])
+            for zid in zone_reports
+        }
 
-        # 6. Early warning alert evaluation + targeted coordinator device dispatch
+        # 6. Early warning alerts + Smart Emergency Incident Detection + coordinator dispatch
         new_alerts = self.alerts.evaluate(session_id, zone_reports, rec_by_zone, elapsed_sec)
+        new_incidents = self.emergency_detector.evaluate(
+            session_id=session_id,
+            venue=self.venue,
+            zone_reports=zone_reports,
+            recommendations_by_zone=rec_by_zone,
+            routes_by_zone=routes_by_zone,
+            closed_zones=closed_zones,
+            elapsed_sec=elapsed_sec,
+            data_mode=data_mode,
+        )
         coord_dispatches: list[DispatchEvent] = []
         if self.coordinators is not None:
             coord_dispatches = self.coordinators.evaluate_transitions(
@@ -165,7 +192,7 @@ class CrowdPulsePipeline:
         # 8. Render tactical overlays onto video frame
         out = frame
         if show_heatmap:
-            out = self.density.render_heatmap_overlay(out, density_grid, alpha=heatmap_alpha)
+            out = self.density.render_heatmap_overlay(out, density_grid, alpha=heatmap_alpha, style=heatmap_style)
         if show_trails or show_boxes or show_vectors:
             out = self._draw_people_overlays(out, people, show_boxes, show_trails, show_vectors)
         if show_zones:
@@ -177,6 +204,10 @@ class CrowdPulsePipeline:
                 zone_densities={k: v.density_ppm2 for k, v in zone_reports.items()},
                 zone_labels={k: v.risk_level for k, v in zone_reports.items()},
             )
+        if show_hotspots and hotspots:
+            from core.density import draw_hotspot_markers
+
+            out = draw_hotspot_markers(out, hotspots)
 
         out = self._draw_top_hud(out, summary, self.detector.backend_used, elapsed_sec)
 
@@ -193,6 +224,8 @@ class CrowdPulsePipeline:
             backend_used=self.detector.backend_used,
             elapsed_sec=elapsed_sec,
             coordinator_dispatches=coord_dispatches,
+            hotspots=hotspots,
+            new_incidents=new_incidents,
         )
 
     @staticmethod

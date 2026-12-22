@@ -345,3 +345,175 @@ def test_face_engine_privacy_and_consent_gate(tmp_path: Path) -> None:
     assert eng.unique_faces_count == 0
 
 
+def test_safety_heatmap_and_hotspot_detection() -> None:
+    from core.density import DensityAnalyzer, draw_hotspot_markers
+    from core.detector import TrackedPerson
+
+    venue = get_venue_presets()["festival_plaza"]
+    da = DensityAnalyzer()
+    # Pack 16 people densely inside Z2 region so a hotspot clearly forms
+    people = [
+        TrackedPerson(
+            track_id=i,
+            bbox=(420 + (i % 4) * 12, 80 + (i // 4) * 14, 434 + (i % 4) * 12, 108 + (i // 4) * 14),
+            confidence=0.9,
+            foot_xy=(427.0 + (i % 4) * 12, 108.0 + (i // 4) * 14),
+            center_xy=(427.0 + (i % 4) * 12, 94.0 + (i // 4) * 14),
+        )
+        for i in range(16)
+    ]
+    grid = da.compute_heatmap_grid(people, 960, 540)
+    buckets, _ = da.assign_zones(people, venue, 960, 540)
+    hotspots = da.detect_hotspots(grid, buckets, venue, 960, 540, threshold=0.35)
+    assert len(hotspots) >= 1
+    assert hotspots[0]["zone_id"] == "Z2"
+
+    frame = np.zeros((540, 960, 3), dtype=np.uint8)
+    safety_out = da.render_heatmap_overlay(frame, grid, style="safety")
+    turbo_out = da.render_heatmap_overlay(frame, grid, style="turbo")
+    assert safety_out.shape == frame.shape and turbo_out.shape == frame.shape
+    marked = draw_hotspot_markers(safety_out, hotspots)
+    assert marked.shape == frame.shape
+
+
+def test_predictive_crowd_analytics_horizons(tmp_path: Path) -> None:
+    from core.predictive_analytics import PredictiveCrowdAnalytics
+    from core.risk_engine import ZoneRiskReport
+    from core.ui_helpers import plot_predictive_horizons
+
+    db = CrowdDatabase(db_path=tmp_path / "pred.db")
+    db.seed_locations_and_traffic_if_empty()
+    engine = PredictiveCrowdAnalytics(db=db)
+
+    def _rep(zid: str, name: str, cnt: int, dens: float, risk: float) -> ZoneRiskReport:
+        return ZoneRiskReport(
+            zone_id=zid, zone_name=name, risk_score=risk, risk_level="WARNING" if risk >= 60 else "SAFE",
+            risk_color="#F97316" if risk >= 60 else "#10B981", density_ppm2=dens, count=cnt,
+            los_grade="E" if dens >= 2 else "B", los_label="Dense", crowd_pressure=2.0,
+            mean_speed_mps=0.6, direction_entropy=0.4, counter_flow_score=0.2, stagnation_score=0.3,
+            net_inflow_rate=0.5, anomaly_score=0.3, behavior_tag="SURGE", trend_per_min=3.0,
+            eta_critical_sec=120, components={}, forecasts=[],
+        )
+
+    zone_reports = {"Z1": _rep("Z1", "Gate", 35, 1.8, 52.0), "Z2": _rep("Z2", "Stage", 55, 2.7, 74.0)}
+    timeline = [
+        {"elapsed_sec": i * 2.0, "total_count": 70 + i * 3, "peak_density": 1.9 + i * 0.08}
+        for i in range(10)
+    ]
+    report = engine.forecast(zone_reports, timeline, max_capacity=120, data_mode="LIVE_DATA")
+    assert [h.horizon_min for h in report.horizons] == [5, 10, 15, 30]
+    assert report.historical_samples > 0
+    assert len(report.peak_hours) >= 1
+    assert all(40.0 <= h.confidence_pct <= 95.0 for h in report.horizons)
+    assert report.data_mode == "LIVE_DATA"
+    fig = plot_predictive_horizons(report)
+    assert len(fig.data) == 3
+
+
+def test_smart_emergency_detector_and_incidents_db(tmp_path: Path) -> None:
+    from core.emergency_detector import SmartEmergencyDetector
+    from core.risk_engine import ZoneRiskReport
+
+    db = CrowdDatabase(db_path=tmp_path / "em.db")
+    venue = get_venue_presets()["festival_plaza"]
+    det = SmartEmergencyDetector(db=db)
+
+    def _r(zid: str, name: str, cnt: int, dens: float, risk: float, tag: str, los: str) -> ZoneRiskReport:
+        return ZoneRiskReport(
+            zone_id=zid, zone_name=name, risk_score=risk, risk_level="CRITICAL" if risk >= 80 else "SAFE",
+            risk_color="#EF4444" if risk >= 80 else "#10B981", density_ppm2=dens, count=cnt,
+            los_grade=los, los_label=los, crowd_pressure=3.8 if dens >= 2.8 else 0.5,
+            mean_speed_mps=2.5 if tag == "PANIC" else 0.8, direction_entropy=0.8 if tag == "PANIC" else 0.2,
+            counter_flow_score=0.7 if tag == "COUNTER-FLOW" else 0.1, stagnation_score=0.7 if dens >= 2.8 else 0.1,
+            net_inflow_rate=1.2, anomaly_score=0.82 if tag != "NORMAL" else 0.1, behavior_tag=tag,
+            trend_per_min=5.0, eta_critical_sec=0 if risk >= 80 else None, components={}, forecasts=[],
+        )
+
+    # Seed baseline low density
+    det.evaluate("s_em", venue, {"Z2": _r("Z2", "Stage Front", 12, 0.8, 22, "NORMAL", "B")}, {"Z2": "Normal"}, elapsed_sec=0.0)
+    # Trigger surge + stampede + unusual movement + congestion + blocked exit
+    det.evaluate("s_em", venue, {"Z2": _r("Z2", "Stage Front", 16, 1.0, 26, "NORMAL", "B")}, {"Z2": "Normal"}, elapsed_sec=1.0)
+    incs = det.evaluate(
+        "s_em",
+        venue,
+        {
+            "Z2": _r("Z2", "Stage Front", 60, 3.6, 92, "PANIC", "F"),
+            "Z3": _r("Z3", "East VIP Exit", 30, 2.2, 68, "NORMAL", "E"),
+        },
+        {"Z2": "HALT inflow", "Z3": "Open alternate"},
+        routes_by_zone={"Z2": "Z2 -> Z5 -> Z6", "Z3": "Z3 -> Z6"},
+        closed_zones={"Z3"},
+        elapsed_sec=2.0,
+        data_mode="LIVE_DATA",
+    )
+    types = {i.incident_type for i in incs}
+    assert "SUDDEN_DENSITY_SURGE" in types
+    assert "STAMPEDE_RISK" in types
+    assert "BLOCKED_OR_OVERCROWDED_EXIT" in types
+    assert "UNUSUAL_MOVEMENT" in types
+    assert "DANGEROUS_CONGESTION_ZONE" in types
+
+    df = db.get_emergency_incidents()
+    assert len(df) >= 5
+    first_id = int(df.iloc[0]["incident_id"])
+    db.update_incident_status(first_id, "RESOLVED")
+    df2 = db.get_emergency_incidents(status="RESOLVED")
+    assert len(df2) == 1
+
+
+def test_evacuation_assistant_and_pdf_reports(tmp_path: Path) -> None:
+    from core.predictive_analytics import PredictiveCrowdAnalytics
+    from core.report_generator import generate_incident_pdf, generate_session_pdf
+    from core.risk_engine import ZoneRiskReport
+    from core.routing import SmartCrowdRouter
+
+    venue = get_venue_presets()["festival_plaza"]
+    router = SmartCrowdRouter(venue)
+
+    reps = {
+        z.zone_id: ZoneRiskReport(
+            zone_id=z.zone_id, zone_name=z.name, risk_score=85.0 if z.zone_id == "Z2" else 22.0,
+            risk_level="CRITICAL" if z.zone_id == "Z2" else "SAFE",
+            risk_color="#EF4444" if z.zone_id == "Z2" else "#10B981",
+            density_ppm2=3.4 if z.zone_id == "Z2" else 0.7,
+            count=40 if z.zone_id == "Z2" else 10,
+            los_grade="E" if z.zone_id == "Z2" else "B", los_label="Dense",
+            crowd_pressure=2.5, mean_speed_mps=0.6, direction_entropy=0.3,
+            counter_flow_score=0.2, stagnation_score=0.5, net_inflow_rate=0.4,
+            anomaly_score=0.5, behavior_tag="SURGE" if z.zone_id == "Z2" else "NORMAL",
+            trend_per_min=2.0, eta_critical_sec=0 if z.zone_id == "Z2" else None,
+            components={}, forecasts=[],
+        )
+        for z in venue.zones
+    }
+    exits = router.get_exit_statuses(reps, closed_zones={"Z3"})
+    assert any(e["exit_id"] == "Z3" and e["status"] == "BLOCKED" for e in exits)
+    alt = router.find_alternative_routes("Z2", reps, closed_zones={"Z3"}, k=3)
+    assert len(alt) >= 1 and all(r["target_exit"] != "Z3" for r in alt)
+    plan = router.zone_evacuation_plan(reps, closed_zones={"Z3"})
+    assert len(plan) == len(venue.zones)
+
+    # PDF generation verification (single incident + executive session)
+    inc_pdf = generate_incident_pdf(
+        {
+            "incident_id": 1, "incident_type": "STAMPEDE_RISK", "zone_id": "Z2", "zone_name": "Stage Front",
+            "severity": "CRITICAL", "density_before": 1.1, "density_during": 3.6,
+            "count_before": 18, "count_during": 60, "risk_score": 92.0,
+            "recommended_response": "HALT inflow immediately.", "evacuation_route": "Z2 -> Z5 -> Z6",
+            "status": "ACTIVE", "data_mode": "DEMO_MODE", "detected_at": "2026-12-22T12:00:00Z",
+        },
+        venue_name=venue.name,
+    )
+    assert inc_pdf.startswith(b"%PDF-") and len(inc_pdf) > 1000
+
+    pred = PredictiveCrowdAnalytics(db=None).forecast(reps, [], max_capacity=200, data_mode="DEMO_MODE")
+    exec_pdf = generate_session_pdf(
+        session_name="test_sess", venue_name=venue.name,
+        summary={"total_count": 90, "peak_density": 3.4, "overall_risk": 72.0, "risk_level": "WARNING", "active_anomalies": 1},
+        zone_reports=reps, recommendations=[{"priority": "P1", "title": "Decompress", "route": "Z2 -> Z5", "action": "Divert", "impact": "-1.2 p/m2"}],
+        alerts=[], incidents=[], pred_report=pred, data_mode="DEMO_MODE",
+    )
+    assert exec_pdf.startswith(b"%PDF-") and len(exec_pdf) > 1500
+
+
+
