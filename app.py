@@ -366,6 +366,7 @@ _total_in_top = int(_locs_top["total_in"].sum()) if (not _locs_top.empty and "to
 _total_out_top = int(_locs_top["total_out"].sum()) if (not _locs_top.empty and "total_out" in _locs_top.columns) else 0
 _total_cap_top = int(_locs_top["max_capacity"].sum()) if (not _locs_top.empty and "max_capacity" in _locs_top.columns) else 225
 _cams_online_top = int((_locs_top["camera_status"] == "ONLINE").sum()) if (not _locs_top.empty and "camera_status" in _locs_top.columns) else 0
+_cams_ready_top = int((_locs_top["camera_status"].isin(["ONLINE", "READY"])).sum()) if (not _locs_top.empty and "camera_status" in _locs_top.columns) else 0
 _cams_total_top = len(_locs_top)
 
 _pred_engine = PredictiveCrowdAnalytics(db=db)
@@ -476,9 +477,9 @@ with tab_live:
     m3.markdown(
         kpi_card(
             "Camera Monitoring",
-            f"{_cams_online_top}/{_cams_total_top} ONLINE",
-            f"Hotspots: {len(last_res.hotspots)}",
-            "#10B981" if _cams_online_top == _cams_total_top and _cams_total_top > 0 else "#F59E0B",
+            f"{_cams_ready_top}/{_cams_total_top} READY" if _cams_online_top == 0 else f"{_cams_online_top}/{_cams_total_top} LIVE",
+            f"{_cams_online_top} active · {len(last_res.hotspots)} hotspots",
+            "#10B981" if _cams_ready_top == _cams_total_top and _cams_total_top > 0 else "#F59E0B",
         ),
         unsafe_allow_html=True,
     )
@@ -500,7 +501,8 @@ with tab_live:
         ctrl_col4.caption("Live physics simulation renders multi-zone crowd behavior in real time and runs density, pressure, anomaly, and predictive risk engines.")
 
         if btn_step:
-            last_res = _step_simulation(steps=1)
+            _step_simulation(steps=1)
+            st.rerun()
 
         if btn_live:
             prog = st.progress(0.0, text="Streaming live frames...")
@@ -721,12 +723,12 @@ with tab_pred:
     # 4 horizon KPI cards (+5, +10, +15, +30 min)
     hc_cols = st.columns(4)
     for col_box, hp in zip(hc_cols, pred_report.horizons):
-        tag = "⚠ OVERCROWD" if hp.will_overcrowd else f"{hp.predicted_level}"
+        tag = "⚠ HIGH" if hp.will_overcrowd else f"{hp.predicted_level}"
         col_box.markdown(
             kpi_card(
-                f"+{hp.horizon_min} min ({hp.target_time_label})",
+                f"+{hp.horizon_min}m ({hp.target_time_label})",
                 f"{hp.predicted_crowd:.0f} pax",
-                f"{hp.predicted_density_ppm2:.2f} /m² · {hp.confidence_pct:.0f}% conf · {tag}",
+                f"{hp.predicted_density_ppm2:.2f}/m² · {hp.confidence_pct:.0f}% · {tag}",
                 hp.predicted_color,
             ),
             unsafe_allow_html=True,
@@ -814,7 +816,7 @@ with tab_pred:
         )
 
     incidents_df = db.get_emergency_incidents(limit=40)
-    eh1, eh2, eh3, eh4 = st.columns([2.0, 1.0, 1.15, 1.15])
+    eh1, eh2, eh3, eh4 = st.columns([1.85, 1.0, 1.35, 1.0])
     eh1.markdown(f"**Detected Incidents ({len(incidents_df)} logged, {len(_active_incidents_df)} active)**")
     if eh2.button("✅ ACK Incidents", width="stretch", disabled=_active_incidents_df.empty):
         db.acknowledge_all_incidents()
@@ -832,7 +834,7 @@ with tab_pred:
         data_mode=current_data_mode,
     )
     eh3.download_button(
-        "📕 Executive Report (PDF)",
+        "📕 Exec Report (PDF)",
         data=exec_pdf_bytes,
         file_name=f"crowdpulse_executive_{st.session_state['session_id']}.pdf",
         mime="application/pdf",
@@ -967,7 +969,10 @@ with tab_route:
             default=[z for z in st.session_state["closed_zones"] if z in venue.zone_map()],
             format_func=lambda z: f"{z} — {venue.zone_map()[z].name}",
         )
-        st.session_state["closed_zones"] = set(closed_selection)
+        new_closed = set(closed_selection)
+        if new_closed != st.session_state["closed_zones"]:
+            st.session_state["closed_zones"] = new_closed
+            st.rerun()
 
         route_res = router.find_safest_exit_route(
             origin_z, last_res.zone_reports, closed_zones=st.session_state["closed_zones"]
@@ -1186,9 +1191,13 @@ with tab_hist:
             width="stretch",
             hide_index=True,
         )
+        _s_ids = sessions_df["session_id"].tolist()
+        _rich = sessions_df.index[sessions_df["snapshots"] >= 5].tolist()
+        _default_sidx = int(_rich[0]) if _rich else 0
         chosen_sid = st.selectbox(
             "Inspect Session Telemetry",
-            sessions_df["session_id"].tolist(),
+            _s_ids,
+            index=_default_sidx,
             format_func=lambda s: f"{s} — {sessions_df.loc[sessions_df['session_id'] == s, 'name'].iloc[0]}",
         )
         t_df = db.get_session_telemetry(chosen_sid)
@@ -1631,7 +1640,7 @@ with tab_counter:
 
     # Top 6 Admin KPI Cards
     pk1, pk2, pk3, pk4, pk5, pk6 = st.columns(6)
-    pk1.markdown(kpi_card("Crowd Now", f"{agg_crowd}", f"IN−OUT (+{agg_base})", "#00E5FF"), unsafe_allow_html=True)
+    pk1.markdown(kpi_card("Crowd Now", f"{agg_crowd}", f"Base {agg_base} + IN − OUT", "#00E5FF"), unsafe_allow_html=True)
     pk2.markdown(kpi_card("Entries (IN)", f"{agg_in}", "Total entered", "#10B981"), unsafe_allow_html=True)
     pk3.markdown(kpi_card("Exits (OUT)", f"{agg_out}", "Total exited", "#F97316"), unsafe_allow_html=True)
     pk4.markdown(kpi_card("Density %", f"{agg_occ_pct:.0f}%", f"{agg_dens_lvl} · Cap {agg_max_cap}", agg_dens_col), unsafe_allow_html=True)
