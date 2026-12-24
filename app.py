@@ -21,10 +21,12 @@ from config.settings import (
     DEFAULT_RTSP_URL,
     DEFAULT_WARNING_THRESHOLD,
     DEFAULT_WATCH_THRESHOLD,
+    EXTERNAL_REPORT_PATH,
     FRAME_HEIGHT,
     FRAME_WIDTH,
     OUTPUTS_DIR,
     SAMPLES_DIR,
+    SHANGHAITECH_YOLO_MODEL_PATH,
     TRAINING_REPORT_PATH,
     UPLOADS_DIR,
     YOLO_MODEL_NAME,
@@ -184,6 +186,8 @@ with st.sidebar:
     yolo_weights_map = {f"Pretrained COCO ({YOLO_MODEL_NAME})": YOLO_MODEL_NAME}
     if CUSTOM_YOLO_MODEL_PATH.exists():
         yolo_weights_map["Kaggle Crowd/Head (Fine-Tuned)"] = str(CUSTOM_YOLO_MODEL_PATH)
+    if SHANGHAITECH_YOLO_MODEL_PATH.exists():
+        yolo_weights_map["ShanghaiTech Crowd/Head (Fine-Tuned)"] = str(SHANGHAITECH_YOLO_MODEL_PATH)
     yolo_weights_label = st.selectbox(
         "YOLO Model Weights",
         list(yolo_weights_map.keys()),
@@ -1431,6 +1435,40 @@ with tab_hist:
                 ic2.image(str(m_img), caption="Kaggle Mall Dataset: Held-Out Test Frame Calibration Result", width="stretch")
     else:
         st.info("No Kaggle training report found yet. Run `python scripts/train_kaggle_models.py` to download the Kaggle datasets and train both models.")
+
+    if EXTERNAL_REPORT_PATH.exists():
+        st.markdown("---")
+        st.markdown("### 🌐 External Dataset Benchmarks (ShanghaiTech, PNNL ParkingLOT & PETS2009)")
+        erep = json.loads(EXTERNAL_REPORT_PATH.read_text(encoding="utf-8"))
+        st_b = erep["shanghaitech_yolo_part_b"]
+        st_cal = erep["shanghaitech_count_calibrator"]
+        ek1, ek2, ek3, ek4 = st.columns(4)
+        ek1.markdown(kpi_card("COCO Baseline MAE", f"{st_b['baseline_coco']['mae']:.1f}", f"R² {st_b['baseline_coco']['r2']:.2f} (Part B)", "#EF4444"), unsafe_allow_html=True)
+        ek2.markdown(kpi_card("Kaggle Head MAE", f"{st_b['kaggle_head_yolov8n']['mae']:.1f}", f"R² {st_b['kaggle_head_yolov8n']['r2']:.2f} (Part B)", "#F59E0B"), unsafe_allow_html=True)
+        ek3.markdown(kpi_card("ShanghaiTech FT MAE", f"{st_b['shanghaitech_finetuned_yolov8n']['mae']:.1f}", f"R² {st_b['shanghaitech_finetuned_yolov8n']['r2']:.2f} (3.7× better)", "#10B981"), unsafe_allow_html=True)
+        ek4.markdown(kpi_card("RF Calibrator MAE", f"{st_cal['models']['random_forest']['part_b_cctv']['mae']:.1f}", f"R² {st_cal['models']['random_forest']['part_b_cctv']['r2']:.2f} (Part B)", "#00E5FF"), unsafe_allow_html=True)
+
+        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+        ec1, ec2 = st.columns(2)
+        st_img = OUTPUTS_DIR / "shanghaitech_eval_predictions.jpg"
+        pl_img = OUTPUTS_DIR / "parkinglot_bytetrack_demo.jpg"
+        if st_img.is_file():
+            ec1.image(str(st_img), caption="ShanghaiTech Part B Test Set: GT vs COCO vs Fine-Tuned YOLOv8n", width="stretch")
+        if pl_img.is_file():
+            ec2.image(str(pl_img), caption="PNNL ParkingLOT 1 (1080p): Real YOLOv8n + ByteTrack Tracking", width="stretch")
+
+        with st.expander("📋 Dataset Source Status & Video Benchmark Metrics", expanded=False):
+            st.dataframe(
+                pd.DataFrame([{"Source": k, "Status": v} for k, v in erep.get("sources_status", {}).items()]),
+                width="stretch",
+                hide_index=True,
+            )
+            pl_rows = [
+                {"Video": k, **v}
+                for k, v in erep.get("video_benchmarks", {}).get("parkinglot_bytetrack", {}).items()
+            ]
+            if pl_rows:
+                st.dataframe(pd.DataFrame(pl_rows), width="stretch", hide_index=True)
 
 
 # =========================== TAB 6: ZONE COORDINATORS & DEVICES ===========================

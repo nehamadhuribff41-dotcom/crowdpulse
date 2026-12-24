@@ -1,0 +1,169 @@
+{
+  "generated_at": "2026-12-24T09:40:12.553495+00:00",
+  "total_elapsed_sec": 281.4,
+  "sources_status": {
+    "desenzhou/ShanghaiTechDataset": "DOWNLOADED & TRAINED (Part A dense + Part B street CCTV, 1,198 labeled images)",
+    "crcv.ucf.edu/data/ParkingLOT": "VIDEOS DOWNLOADED & BENCHMARKED (PNNL 1 & 2, 1080p); legacy GT .txt URLs returned HTTP 404",
+    "visal.cs.cityu.edu.hk/research/peoplecnt-pets": "DOWNLOADED DEMO CLIPS (pre-annotated visualization .mov, not used for training)",
+    "crcv.ucf.edu/research/data-sets/ucf-qnrf": "NO DIRECT ARCHIVE LINK (requires external registration/mirror)",
+    "crcv.ucf.edu/data/VIRAT.php": "EXTERNAL REDIRECT (viratdata.org registration/license required)",
+    "tgiccc.telangana.gov.in": "INFO PORTAL ONLY (no downloadable CCTV videos or public datasets)",
+    "youtube_live_webcam_search": "SKIPPED (copyrighted third-party livestreams without dataset licenses or annotations)"
+  },
+  "shanghaitech_yolo_part_b": {
+    "split": {
+      "train_images": 240,
+      "val_images": 80,
+      "train_boxes": 31140,
+      "val_boxes": 10724,
+      "dataset_yaml": "/home/antigravity/crowdpulse/data/external/st_partb_yolo/dataset.yaml"
+    },
+    "epochs": 6,
+    "imgsz": 416,
+    "train_elapsed_sec": 235.9,
+    "weights_file": "crowdpulse_shanghaitech_yolov8n.pt",
+    "eval_images": 80,
+    "mean_gt_count": 134.46,
+    "baseline_coco": {
+      "mae": 121.45,
+      "rmse": 162.72,
+      "r2": -1.27,
+      "mape_pct": 82.57
+    },
+    "kaggle_head_yolov8n": {
+      "mae": 58.71,
+      "rmse": 101.81,
+      "r2": 0.1113,
+      "mape_pct": 30.14
+    },
+    "shanghaitech_finetuned_yolov8n": {
+      "mae": 32.84,
+      "rmse": 63.76,
+      "r2": 0.6515,
+      "mape_pct": 22.03
+    },
+    "comparison_image": "data/outputs/shanghaitech_eval_predictions.jpg"
+  },
+  "shanghaitech_count_calibrator": {
+    "train_images": 360,
+    "test_images": 180,
+    "best_model": "random_forest",
+    "models": {
+      "raw_st_yolo_part_a": {
+        "mae": 225.6,
+        "rmse": 343.93,
+        "r2": 0.1293,
+        "mape_pct": 48.73
+      },
+      "raw_st_yolo_part_b": {
+        "mae": 30.44,
+        "rmse": 58.74,
+        "r2": 0.6732,
+        "mape_pct": 21.21
+      },
+      "ridge": {
+        "combined": {
+          "mae": 116.66,
+          "rmse": 182.22,
+          "r2": 0.6343,
+          "mape_pct": 63.63
+        },
+        "part_a_dense": {
+          "mae": 192.7,
+          "rmse": 256.56,
+          "r2": 0.5155,
+          "mape_pct": 71.06
+        },
+        "part_b_cctv": {
+          "mae": 55.82,
+          "rmse": 84.29,
+          "r2": 0.327,
+          "mape_pct": 57.69
+        }
+      },
+      "random_forest": {
+        "combined": {
+          "mae": 105.79,
+          "rmse": 190.94,
+          "r2": 0.5984,
+          "mape_pct": 49.05
+        },
+        "part_a_dense": {
+          "mae": 198.97,
+          "rmse": 279.19,
+          "r2": 0.4262,
+          "mape_pct": 73.83
+        },
+        "part_b_cctv": {
+          "mae": 31.24,
+          "rmse": 57.15,
+          "r2": 0.6907,
+          "mape_pct": 29.22
+        }
+      },
+      "gradient_boosting": {
+        "combined": {
+          "mae": 107.57,
+          "rmse": 201.38,
+          "r2": 0.5533,
+          "mape_pct": 50.73
+        },
+        "part_a_dense": {
+          "mae": 197.52,
+          "rmse": 292.21,
+          "r2": 0.3715,
+          "mape_pct": 69.97
+        },
+        "part_b_cctv": {
+          "mae": 35.61,
+          "rmse": 68.45,
+          "r2": 0.5561,
+          "mape_pct": 35.35
+        }
+      }
+    },
+    "model_file": "shanghaitech_count_calibrator.joblib"
+  },
+  "video_benchmarks": {
+    "parkinglot_bytetrack": {
+      "PNNL_Parking_LOT_1": {
+        "resolution": "1920x1080",
+        "source_fps": 29.0,
+        "total_video_frames": 998,
+        "frames_processed": 45,
+        "avg_detected_people": 5.11,
+        "max_detected_people": 8,
+        "unique_bytetrack_ids": 10,
+        "processing_fps": 13.6,
+        "note": "Real 1080p surveillance video (PNNL/UCF); GT text files returned 404 at original host so MOTA not claimed."
+      },
+      "PNNL_Parking_LOT_2": {
+        "resolution": "1920x1080",
+        "source_fps": 30.0,
+        "total_video_frames": 1500,
+        "frames_processed": 45,
+        "avg_detected_people": 4.69,
+        "max_detected_people": 6,
+        "unique_bytetrack_ids": 7,
+        "processing_fps": 14.05,
+        "note": "Real 1080p surveillance video (PNNL/UCF); GT text files returned 404 at original host so MOTA not claimed."
+      }
+    },
+    "pets2009_demos": {
+      "count_13-57-View_001.mov": {
+        "opened": true,
+        "resolution": "776x384",
+        "fps": 10.0,
+        "frames": 221,
+        "note": "Pre-annotated VISAL demo video (used for playback/verification, NOT training data)."
+      },
+      "events_14-33-View_001.mov": {
+        "opened": true,
+        "resolution": "384x288",
+        "fps": 10.0,
+        "frames": 378,
+        "note": "Pre-annotated VISAL demo video (used for playback/verification, NOT training data)."
+      }
+    }
+  }
+}

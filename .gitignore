@@ -23,6 +23,7 @@ data/real_cctv/
 
 # Raw Kaggle datasets, Cloud Run vendored deps & training scratch directories
 data/kaggle/
+data/external/
 runs/
 vendor/
 

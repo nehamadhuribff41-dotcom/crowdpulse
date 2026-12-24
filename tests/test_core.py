@@ -854,3 +854,18 @@ def test_ai_emergency_assistant_camera_health_and_api(tmp_path: Path) -> None:
     assert json.loads(serialize_status_json(db))["occupancy"]["current_occupancy"] >= 0
 
 
+def test_external_datasets_report_accuracy() -> None:
+    import json
+    from config.settings import EXTERNAL_REPORT_PATH
+
+    assert EXTERNAL_REPORT_PATH.exists()
+    rep = json.loads(EXTERNAL_REPORT_PATH.read_text(encoding="utf-8"))
+    st_eval = rep["shanghaitech_yolo_part_b"]
+    assert st_eval["shanghaitech_finetuned_yolov8n"]["mae"] < st_eval["kaggle_head_yolov8n"]["mae"]
+    assert st_eval["kaggle_head_yolov8n"]["mae"] < st_eval["baseline_coco"]["mae"]
+    assert st_eval["shanghaitech_finetuned_yolov8n"]["r2"] > 0.60
+    assert "PNNL_Parking_LOT_1" in rep["video_benchmarks"]["parkinglot_bytetrack"]
+    assert "PNNL_Parking_LOT_2" in rep["video_benchmarks"]["parkinglot_bytetrack"]
+    assert len(rep["sources_status"]) == 7
+
+

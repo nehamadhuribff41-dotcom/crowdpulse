@@ -26,6 +26,7 @@ data/faces/
 data/uploads/
 data/real_cctv/
 data/kaggle/
+data/external/
 runs/
 tests/
 scripts/make_demo_video.py
