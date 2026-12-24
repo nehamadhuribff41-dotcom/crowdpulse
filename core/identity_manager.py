@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import random
+import time
 from typing import Any, Optional
 import urllib.request
 
@@ -21,7 +22,8 @@ from config.settings import DEMO_FACES_DIR, FACES_DIR, SFACE_MODEL_PATH, YUNET_M
 from core.database import CrowdDatabase
 from core.identity_crypto import ENCRYPTION_SCHEME, decrypt_embedding, encrypt_embedding
 
-DEFAULT_COSINE_THRESH = 0.363
+DEFAULT_COSINE_THRESH = 0.55
+MAX_INFERENCE_SIDE = 1280
 
 YUNET_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
@@ -31,6 +33,20 @@ SFACE_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/"
     "face_recognition_sface_2021dec.onnx"
 )
+
+
+def resize_for_inference(frame_bgr: np.ndarray, max_side: int = MAX_INFERENCE_SIDE) -> np.ndarray:
+    """Downscale oversized uploads while preserving aspect ratio for fast CPU inference."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return frame_bgr
+    h, w = frame_bgr.shape[:2]
+    longest = max(h, w)
+    if longest <= max_side:
+        return frame_bgr
+    scale = max_side / float(longest)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    return cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
 # 15 fictional sample individuals paired with synthetic AI portraits (data/demo_faces/CP-ID-001..015.jpg)
 FICTIONAL_SEED_PEOPLE: list[dict[str, Any]] = [
@@ -76,20 +92,43 @@ class RecognitionFrameResult:
     new_unique_visitors: int = 0
     models_ready: bool = False
     note: str = ""
+    latency_ms: float = 0.0
 
 
-def ensure_face_models_available(yunet_path: Path = YUNET_MODEL_PATH, sface_path: Path = SFACE_MODEL_PATH) -> tuple[bool, str]:
-    """Download YuNet / SFace ONNX models from OpenCV Zoo only if missing locally."""
+def ensure_face_models_available(
+    yunet_path: Path = YUNET_MODEL_PATH,
+    sface_path: Path = SFACE_MODEL_PATH,
+    timeout_sec: int = 30,
+    retries: int = 2,
+) -> tuple[bool, str]:
+    """Download YuNet / SFace ONNX models from OpenCV Zoo only if missing locally, with timeout & retry."""
     yunet_path.parent.mkdir(parents=True, exist_ok=True)
     for target, url in [(yunet_path, YUNET_URL), (sface_path, SFACE_URL)]:
         if target.exists() and target.stat().st_size > 100_000:
             continue
-        try:
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
             tmp = target.with_suffix(".tmp")
-            urllib.request.urlretrieve(url, str(tmp))
-            tmp.replace(target)
-        except Exception as exc:
-            return False, f"Failed to load {target.name}: {exc}"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "CrowdPulse/1.0"})
+                with urllib.request.urlopen(req, timeout=timeout_sec) as resp, open(tmp, "wb") as out_f:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                if tmp.stat().st_size < 100_000:
+                    raise IOError(f"Downloaded file too small ({tmp.stat().st_size} bytes)")
+                tmp.replace(target)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                tmp.unlink(missing_ok=True)
+                if attempt < retries:
+                    time.sleep(0.8 * (attempt + 1))
+        if last_err is not None:
+            return False, f"Failed to load {target.name}: {last_err}"
     return True, "OK"
 
 
@@ -114,6 +153,7 @@ class IdentityManager:
         self._recognizer = None
         self._input_size: tuple[int, int] = (0, 0)
         self._gallery: list[dict[str, Any]] = []
+        self._gallery_matrix: np.ndarray = np.empty((0, 128), dtype=np.float32)
         self._init_error = ""
 
         if auto_download_models:
@@ -177,14 +217,21 @@ class IdentityManager:
             return None, None, f"Embedding extraction failed: {exc}"
 
     def reload_gallery(self) -> int:
-        """Decrypt active consented biometric embeddings into memory for fast 1:N matching."""
+        """Decrypt active consented biometric embeddings into a contiguous L2-normalized matrix for fast BLAS 1:N matching."""
         self._gallery.clear()
+        vecs: list[np.ndarray] = []
         df = self.db.list_active_face_profiles()
         if df.empty:
+            self._gallery_matrix = np.empty((0, 128), dtype=np.float32)
             return 0
         for _, row in df.iterrows():
             try:
-                emb = decrypt_embedding(str(row["embedding_enc"]))
+                emb = decrypt_embedding(str(row["embedding_enc"])).astype(np.float32).reshape(-1)
+                norm = float(np.linalg.norm(emb))
+                if norm < 1e-8:
+                    continue
+                emb_u = emb / norm
+                vecs.append(emb_u)
                 self._gallery.append(
                     {
                         "person_id": str(row["person_id"]),
@@ -192,11 +239,15 @@ class IdentityManager:
                         "category": str(row["category"]),
                         "entry_status": str(row["entry_status"]),
                         "photo_path": str(row["photo_path"]),
-                        "embedding": emb,
+                        "embedding": emb_u.reshape(1, -1),
                     }
                 )
             except Exception:
                 continue
+        if vecs:
+            self._gallery_matrix = np.ascontiguousarray(np.vstack(vecs), dtype=np.float32)
+        else:
+            self._gallery_matrix = np.empty((0, 128), dtype=np.float32)
         return len(self._gallery)
 
     def register_person(
@@ -222,7 +273,8 @@ class IdentityManager:
         if not pid or not full_name.strip():
             return {"ok": False, "error": "Both Person ID and Full Name are required."}
 
-        emb, aligned, msg = self.extract_embedding(image_bgr)
+        work_img = resize_for_inference(image_bgr)
+        emb, aligned, msg = self.extract_embedding(work_img)
         if emb is None:
             return {"ok": False, "error": msg}
 
@@ -230,10 +282,10 @@ class IdentityManager:
             photo_file = Path(save_photo_path)
             photo_file.parent.mkdir(parents=True, exist_ok=True)
             if not photo_file.exists():
-                cv2.imwrite(str(photo_file), cv2.resize(image_bgr, (320, 320), interpolation=cv2.INTER_AREA))
+                cv2.imwrite(str(photo_file), cv2.resize(work_img, (320, 320), interpolation=cv2.INTER_AREA))
         else:
             photo_file = FACES_DIR / f"{pid}.jpg"
-            cv2.imwrite(str(photo_file), cv2.resize(aligned if aligned is not None else image_bgr, (256, 256), interpolation=cv2.INTER_AREA))
+            cv2.imwrite(str(photo_file), cv2.resize(aligned if aligned is not None else work_img, (256, 256), interpolation=cv2.INTER_AREA))
 
         now_iso = datetime.now(timezone.utc).isoformat()
         self.db.upsert_person(
@@ -271,17 +323,19 @@ class IdentityManager:
         return {"ok": True, "person_id": pid, "full_name": full_name.strip(), "photo_path": str(photo_file)}
 
     def match_embedding(self, emb: np.ndarray) -> tuple[Optional[dict[str, Any]], float]:
-        if not self._gallery or self._recognizer is None:
+        """Vectorized O(N*128) BLAS cosine similarity matching against the decrypted gallery matrix."""
+        if self._gallery_matrix.shape[0] == 0 or not self._gallery:
             return None, 0.0
-        best_score = -1.0
-        best_entry = None
-        for entry in self._gallery:
-            score = float(self._recognizer.match(emb, entry["embedding"], cv2.FaceRecognizerSF_FR_COSINE))
-            if score > best_score:
-                best_score = score
-                best_entry = entry
-        if best_entry is not None and best_score >= self.cosine_threshold:
-            return best_entry, round(best_score, 3)
+        q = np.asarray(emb, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(q))
+        if norm < 1e-8 or q.size != self._gallery_matrix.shape[1]:
+            return None, 0.0
+        q_u = q / norm
+        sims = self._gallery_matrix @ q_u
+        best_idx = int(np.argmax(sims))
+        best_score = float(sims[best_idx])
+        if best_score >= self.cosine_threshold:
+            return self._gallery[best_idx], round(best_score, 3)
         return None, round(max(0.0, best_score), 3)
 
     def recognize_frame(
@@ -294,7 +348,8 @@ class IdentityManager:
         gate_id: str = "LOC-G1",
         is_demo: int = 0,
     ) -> RecognitionFrameResult:
-        """Detect all faces, match against encrypted gallery, draw green/yellow boxes, and prevent duplicate visitor counts."""
+        """Detect all faces, match against encrypted gallery (vectorized BLAS), draw green/yellow boxes, and prevent duplicate visitor counts."""
+        t0 = time.perf_counter()
         if not self.models_ready:
             return RecognitionFrameResult(
                 annotated_bgr=frame_bgr.copy() if frame_bgr is not None else np.zeros((360, 640, 3), dtype=np.uint8),
@@ -302,8 +357,17 @@ class IdentityManager:
                 note=self._init_error or "Face recognition models unavailable.",
             )
 
-        out = frame_bgr.copy()
-        faces_raw = self._detect_raw(frame_bgr)
+        if frame_bgr is None or frame_bgr.size == 0:
+            return RecognitionFrameResult(
+                annotated_bgr=np.zeros((360, 640, 3), dtype=np.uint8),
+                models_ready=True,
+                note="Empty or unreadable image.",
+            )
+
+        work = resize_for_inference(frame_bgr)
+        out = work.copy()
+        fh, fw = out.shape[:2]
+        faces_raw = self._detect_raw(work)
         matches: list[IdentityMatch] = []
         reg_count = 0
         unk_count = 0
@@ -312,7 +376,7 @@ class IdentityManager:
         for idx, f in enumerate(faces_raw, start=1):
             x, y, w, h = int(max(0, f[0])), int(max(0, f[1])), int(f[2]), int(f[3])
             det_conf = float(f[14])
-            emb, _, msg = self.extract_embedding(frame_bgr, face_row=f)
+            emb, _, _ = self.extract_embedding(work, face_row=f)
 
             entry = None
             sim = 0.0
@@ -334,7 +398,6 @@ class IdentityManager:
                 pid = None
                 fname = "Unknown"
                 cat = "Unregistered"
-                # Spatial bucket track ID avoids duplicating same unknown person in repeated frames
                 cx_b = int((x + w * 0.5) // 48)
                 cy_b = int((y + h * 0.5) // 48)
                 track_id = f"UNK-{camera_id}-{cx_b}x{cy_b}"
@@ -367,17 +430,18 @@ class IdentityManager:
                         confidence=sim,
                     )
 
-            # Draw crisp bounding box + non-overlapping label pill
-            cv2.rectangle(out, (x, y), (x + w, y + h), box_bgr, 3)
+            # Draw crisp bounding box + edge-clamped non-clipping label pill
+            cv2.rectangle(out, (x, y), (min(fw - 1, x + w), min(fh - 1, y + h)), box_bgr, 3)
             font = cv2.FONT_HERSHEY_SIMPLEX
-            (tw1, _), _ = cv2.getTextSize(label_top, font, 0.50, 1)
-            (tw2, _), _ = cv2.getTextSize(label_sub, font, 0.42, 1)
-            pill_w = max(tw1, tw2) + 14
-            py1 = max(0, y - 38)
-            cv2.rectangle(out, (x, py1), (min(out.shape[1], x + pill_w), py1 + 36), (12, 17, 28), -1)
-            cv2.rectangle(out, (x, py1), (min(out.shape[1], x + pill_w), py1 + 36), box_bgr, 1)
-            cv2.putText(out, label_top, (x + 6, py1 + 15), font, 0.50, box_bgr, 1, cv2.LINE_AA)
-            cv2.putText(out, label_sub, (x + 6, py1 + 30), font, 0.42, (226, 232, 240), 1, cv2.LINE_AA)
+            (tw1, _), _ = cv2.getTextSize(label_top, font, 0.48, 1)
+            (tw2, _), _ = cv2.getTextSize(label_sub, font, 0.40, 1)
+            pill_w = min(fw - 2, max(tw1, tw2) + 14)
+            px1 = max(0, min(x, fw - pill_w - 1))
+            py1 = y - 38 if y >= 40 else min(max(0, fh - 38), y + h + 4)
+            cv2.rectangle(out, (px1, py1), (min(fw - 1, px1 + pill_w), min(fh - 1, py1 + 36)), (12, 17, 28), -1)
+            cv2.rectangle(out, (px1, py1), (min(fw - 1, px1 + pill_w), min(fh - 1, py1 + 36)), box_bgr, 1)
+            cv2.putText(out, label_top, (px1 + 6, py1 + 15), font, 0.48, box_bgr, 1, cv2.LINE_AA)
+            cv2.putText(out, label_sub, (px1 + 6, py1 + 30), font, 0.40, (226, 232, 240), 1, cv2.LINE_AA)
 
             matches.append(
                 IdentityMatch(
@@ -394,6 +458,7 @@ class IdentityManager:
                 )
             )
 
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return RecognitionFrameResult(
             annotated_bgr=out,
             matches=matches,
@@ -402,30 +467,34 @@ class IdentityManager:
             unknown_count=unk_count,
             new_unique_visitors=new_visitors,
             models_ready=True,
+            latency_ms=round(elapsed_ms, 1),
         )
 
     def search_by_face_image(self, image_bgr: np.ndarray, top_k: int = 3) -> dict[str, Any]:
-        """Match an uploaded/captured face photo against encrypted active registered profiles."""
-        emb, _, msg = self.extract_embedding(image_bgr)
+        """Match an uploaded/captured face photo against encrypted active registered profiles using vectorized cosine dot product."""
+        work = resize_for_inference(image_bgr)
+        emb, _, msg = self.extract_embedding(work)
         if emb is None:
             return {"ok": False, "error": msg, "matches": []}
-        if not self._gallery:
+        if self._gallery_matrix.shape[0] == 0 or not self._gallery:
             return {"ok": True, "matches": [], "note": "No active registered face profiles."}
 
-        scored = []
-        for entry in self._gallery:
-            sim = float(self._recognizer.match(emb, entry["embedding"], cv2.FaceRecognizerSF_FR_COSINE))
-            scored.append(
-                {
-                    "person_id": entry["person_id"],
-                    "full_name": entry["full_name"],
-                    "category": entry["category"],
-                    "similarity": round(sim, 3),
-                    "matched": bool(sim >= self.cosine_threshold),
-                }
-            )
-        scored.sort(key=lambda r: -r["similarity"])
-        return {"ok": True, "matches": scored[:top_k]}
+        q = np.asarray(emb, dtype=np.float32).reshape(-1)
+        q_u = q / (float(np.linalg.norm(q)) + 1e-8)
+        sims = self._gallery_matrix @ q_u
+        k = min(int(top_k), len(self._gallery))
+        top_indices = np.argsort(-sims)[:k]
+        matches = [
+            {
+                "person_id": self._gallery[int(i)]["person_id"],
+                "full_name": self._gallery[int(i)]["full_name"],
+                "category": self._gallery[int(i)]["category"],
+                "similarity": round(float(sims[int(i)]), 3),
+                "matched": bool(float(sims[int(i)]) >= self.cosine_threshold),
+            }
+            for i in top_indices
+        ]
+        return {"ok": True, "matches": matches}
 
     def revoke_consent_and_delete(self, person_id: str, recorded_by: str = "ADMIN", delete_person: bool = True) -> dict[str, Any]:
         photo_path = self.db.revoke_consent_and_delete_biometrics(person_id, recorded_by=recorded_by, delete_person=delete_person)
@@ -476,22 +545,31 @@ class IdentityManager:
                 continue
             seeded += 1
 
-            # Seed realistic multi-day recognition & entry/exit history (flagged is_demo=1)
+            # Seed deduplicated visitor track + realistic multi-day recognition & entry/exit history (flagged is_demo=1)
+            # Keep historical log entries from overwriting intended current entry_status (INSIDE/OUTSIDE).
+            self.db.upsert_visitor_track(
+                person_id=pid,
+                track_id=f"TRK-{pid}",
+                camera_id=rng.choice(["CAM-ID-01", "CAM-ID-02"]),
+                ts_iso=(now - timedelta(hours=rng.randint(1, 5))).isoformat(),
+                increment_visits=False,
+            )
             for d_off in range(min(5, item["total_visits"])):
                 ts_in = now - timedelta(days=d_off, hours=rng.randint(1, 8), minutes=rng.randint(0, 50))
                 sim = round(rng.uniform(0.62, 0.94), 3)
                 cam = rng.choice(["CAM-ID-01", "CAM-ID-02"])
                 gate = rng.choice(["LOC-G1", "LOC-G2", "LOC-G3"])
                 self.db.log_recognition_event(pid, item["full_name"], "RECOGNIZED", sim, camera_id=cam, track_id=f"TRK-{pid}", is_demo=1, ts_iso=ts_in.isoformat())
-                self.db.log_entry_exit(pid, item["full_name"], "IN", gate_id=gate, camera_id=cam, confidence=sim, ts_iso=ts_in.isoformat())
+                self.db.log_entry_exit(pid, item["full_name"], "IN", gate_id=gate, camera_id=cam, confidence=sim, ts_iso=ts_in.isoformat(), update_status=False)
                 if item["entry_status"] == "OUTSIDE" or d_off > 0:
                     ts_out = ts_in + timedelta(hours=rng.randint(1, 4))
                     if ts_out < now:
-                        self.db.log_entry_exit(pid, item["full_name"], "OUT", gate_id=gate, camera_id=cam, confidence=sim, ts_iso=ts_out.isoformat())
+                        self.db.log_entry_exit(pid, item["full_name"], "OUT", gate_id=gate, camera_id=cam, confidence=sim, ts_iso=ts_out.isoformat(), update_status=False)
 
-        # Seed a few anonymous unknown detections for analytics charts (flagged is_demo=1)
+        # Seed a few anonymous unknown detections + deduplicated tracks for analytics charts (flagged is_demo=1)
         for k in range(12):
             ts_u = now - timedelta(days=rng.randint(0, 4), hours=rng.randint(0, 10))
+            self.db.upsert_visitor_track(person_id=None, track_id=f"UNK-SEED-{k}", camera_id="CAM-ID-01", ts_iso=ts_u.isoformat(), increment_visits=False)
             self.db.log_recognition_event(None, "Unknown", "UNKNOWN", round(rng.uniform(0.71, 0.95), 3), camera_id="CAM-ID-01", track_id=f"UNK-SEED-{k}", is_demo=1, ts_iso=ts_u.isoformat())
 
         self.reload_gallery()

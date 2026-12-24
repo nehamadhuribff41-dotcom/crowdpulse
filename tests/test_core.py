@@ -658,3 +658,69 @@ def test_identity_management_end_to_end(tmp_path: Path, monkeypatch) -> None:
         assert c_row is not None and c_row["consent_status"] == "WITHDRAWN"
         fp_cnt = conn.execute("SELECT COUNT(*) FROM face_profiles WHERE person_id = 'CP-ID-099'").fetchone()[0]
         assert fp_cnt == 0
+
+
+def test_identity_efficiency_scenes_and_benchmark(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import cv2
+    from cryptography.fernet import Fernet
+    from config.settings import DEMO_FACES_DIR, IDENTITY_BENCHMARK_PATH, VENUE_SCENARIOS_CSV
+    from core.identity_manager import IdentityManager, resize_for_inference
+    from core.identity_ui import _esc
+    from core.ui_helpers import plot_identity_robustness_bars
+
+    # HTML escaping prevents markup injection
+    assert "<script>" not in _esc("<script>alert(1)</script>")
+
+    # Oversized upload downscaling preserves aspect ratio
+    big = np.zeros((1600, 2400, 3), dtype=np.uint8)
+    small = resize_for_inference(big, max_side=1280)
+    assert max(small.shape[:2]) == 1280
+    assert small.shape[1] == 1280 and small.shape[0] == 853
+
+    monkeypatch.setenv("CROWDPULSE_BIOMETRIC_KEY", Fernet.generate_key().decode("utf-8"))
+    db = CrowdDatabase(db_path=tmp_path / "eff.db")
+    mgr = IdentityManager(db=db, auto_download_models=False)
+    seeded = mgr.seed_fictional_identities_if_empty()
+    assert seeded == 15
+
+    # Seed consistency: Inside Now matches intended 9 INSIDE people & Unique Visitors populated (15 reg + 12 unk)
+    analytics = db.get_recognition_analytics()
+    assert analytics["currently_inside"] == 9
+    assert analytics["unique_visitors"] == 27
+    cams = db.get_recognition_cameras()
+    assert "CAM-ID-01" in cams and "CAM-ID-02" in cams
+
+    # Vectorized BLAS matching matches OpenCV SFace cosine score exactly
+    probe = cv2.imread(str(DEMO_FACES_DIR / "CP-ID-001.jpg"))
+    emb, _, _ = mgr.extract_embedding(probe)
+    entry, vec_sim = mgr.match_embedding(emb)
+    assert entry is not None and entry["person_id"] == "CP-ID-001"
+    cv_sim = float(mgr._recognizer.match(emb, entry["embedding"], cv2.FaceRecognizerSF_FR_COSINE))
+    assert abs(vec_sim - round(cv_sim, 3)) <= 0.002
+
+    # All 4 new multi-condition synthetic scenes separate registered vs unknown accurately
+    expected_scenes = {
+        "scene_mixed_5faces.jpg": (5, 4, 1),
+        "scene_dim_corridor.jpg": (4, 3, 1),
+        "scene_entry_gate_blur.jpg": (3, 2, 1),
+        "scene_distant_small_faces.jpg": (4, 3, 1),
+    }
+    for fname, (tot, reg, unk) in expected_scenes.items():
+        im = cv2.imread(str(DEMO_FACES_DIR / fname))
+        assert im is not None
+        res = mgr.recognize_frame(im, camera_id="CAM-BENCH", log_to_db=False, is_demo=1)
+        assert res.total_faces == tot, f"{fname}: got {res.total_faces} expected {tot}"
+        assert res.registered_count == reg, f"{fname}: got {res.registered_count} reg expected {reg}"
+        assert res.unknown_count == unk, f"{fname}: got {res.unknown_count} unk expected {unk}"
+        assert res.latency_ms > 0.0
+
+    # Benchmark JSON, venue scenarios CSV, and robustness Plotly chart
+    assert IDENTITY_BENCHMARK_PATH.exists()
+    bm = json.loads(IDENTITY_BENCHMARK_PATH.read_text(encoding="utf-8"))
+    assert bm["summary"]["rank1_accuracy_pct"] >= 95.0
+    assert bm["matching_speed_benchmark"]["N=1000"]["speedup_x"] > 10.0
+    fig = plot_identity_robustness_bars(bm["perturbations"])
+    assert len(fig.data) == 2
+    assert VENUE_SCENARIOS_CSV.exists()
+

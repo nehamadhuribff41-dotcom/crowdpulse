@@ -23,13 +23,19 @@ class CrowdDatabase:
     def __init__(self, db_path: Path | str = DB_PATH):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(self.db_path), timeout=15.0) as _conn:
+            _conn.execute("PRAGMA journal_mode=WAL;")
+            _conn.execute("PRAGMA synchronous=NORMAL;")
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-8000;")
         return conn
 
     def init_schema(self) -> None:
@@ -343,8 +349,10 @@ class CrowdDatabase:
                 CREATE INDEX IF NOT EXISTS idx_cap_alerts_ack ON capacity_alerts(location_id, acknowledged);
                 CREATE INDEX IF NOT EXISTS idx_incidents_status ON emergency_incidents(status, detected_at);
                 CREATE INDEX IF NOT EXISTS idx_rec_logs_person_date ON recognition_logs(person_id, date_bucket);
+                CREATE INDEX IF NOT EXISTS idx_rec_logs_cam_status ON recognition_logs(camera_id, status, log_id DESC);
                 CREATE INDEX IF NOT EXISTS idx_visitor_track_date ON visitor_tracking(track_id, date_bucket);
                 CREATE INDEX IF NOT EXISTS idx_entry_exit_person ON entry_exit_logs(person_id, ts_iso);
+                CREATE INDEX IF NOT EXISTS idx_ee_person_id ON entry_exit_logs(person_id, event_id DESC);
                 CREATE INDEX IF NOT EXISTS idx_consent_person ON consent_records(person_id, consent_status);
                 """
             )
@@ -1845,9 +1853,11 @@ class CrowdDatabase:
         person_id: Optional[str],
         track_id: str,
         camera_id: str = "CAM-ID-01",
+        ts_iso: Optional[str] = None,
+        increment_visits: bool = True,
     ) -> bool:
         """Track unique visitors with deduplication. Returns True ONLY if this is a new visitor record today."""
-        now_dt = datetime.now(timezone.utc)
+        now_dt = datetime.fromisoformat(ts_iso) if ts_iso else datetime.now(timezone.utc)
         ts_s = now_dt.isoformat()
         date_b = now_dt.strftime("%Y-%m-%d")
         with self._connect() as conn:
@@ -1874,7 +1884,7 @@ class CrowdDatabase:
                 """,
                 (person_id, track_id, camera_id, ts_s, ts_s, date_b),
             )
-            if person_id:
+            if person_id and increment_visits:
                 conn.execute(
                     "UPDATE persons SET total_visits = total_visits + 1, last_seen = ?, updated_at = ? WHERE person_id = ?",
                     (ts_s, ts_s, person_id),
@@ -1890,6 +1900,7 @@ class CrowdDatabase:
         camera_id: str = "CAM-ID-01",
         confidence: float = 0.0,
         ts_iso: Optional[str] = None,
+        update_status: bool = True,
     ) -> int:
         now_dt = datetime.fromisoformat(ts_iso) if ts_iso else datetime.now(timezone.utc)
         ts_s = now_dt.isoformat()
@@ -1903,11 +1914,19 @@ class CrowdDatabase:
                 """,
                 (person_id, full_name, d, gate_id, camera_id, round(float(confidence), 3), ts_s, now_dt.strftime("%Y-%m-%d")),
             )
-            conn.execute(
-                "UPDATE persons SET entry_status = ?, last_seen = ?, updated_at = ? WHERE person_id = ?",
-                (new_entry_status, ts_s, ts_s, person_id),
-            )
+            if update_status:
+                conn.execute(
+                    "UPDATE persons SET entry_status = ?, last_seen = ?, updated_at = ? WHERE person_id = ?",
+                    (new_entry_status, ts_s, ts_s, person_id),
+                )
             return int(cur.lastrowid or 0)
+
+    def get_recognition_cameras(self) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT camera_id FROM recognition_logs WHERE camera_id IS NOT NULL ORDER BY camera_id ASC"
+            ).fetchall()
+            return [str(r[0]) for r in rows if r[0]]
 
     def get_recognition_logs(
         self,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import html
+import json
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from config.settings import DEMO_FACES_DIR
+from config.settings import DEMO_FACES_DIR, IDENTITY_BENCHMARK_PATH, VENUE_SCENARIOS_CSV
 from core.database import CrowdDatabase
 from core.identity_auth import (
     authenticate_role,
@@ -25,6 +27,7 @@ from core.identity_manager import DEFAULT_COSINE_THRESH, IdentityManager, Recogn
 from core.people_counter import classify_density_level
 from core.ui_helpers import (
     kpi_card,
+    plot_identity_robustness_bars,
     plot_recognition_daily_stats,
     plot_recognition_top_participants,
 )
@@ -36,6 +39,10 @@ _CAT_COLORS = {
     "Organizer": "#A78BFA",
     "Visitor": "#F59E0B",
 }
+
+
+def _esc(val: Any) -> str:
+    return html.escape("" if val is None else str(val), quote=True)
 
 
 def _decode_uploaded_bgr(uploaded_file) -> np.ndarray | None:
@@ -53,6 +60,10 @@ def _load_sample_frames() -> dict[str, Path]:
     options: dict[str, Path] = {}
     candidates = [
         ("Group Test Frame (3 Registered + 1 Unknown)", DEMO_FACES_DIR / "group_test_frame.jpg"),
+        ("Mixed Crowd Scene (4 Registered + 1 Unknown)", DEMO_FACES_DIR / "scene_mixed_5faces.jpg"),
+        ("Dim Low-Light Corridor (3 Registered + 1 Unknown)", DEMO_FACES_DIR / "scene_dim_corridor.jpg"),
+        ("Soft-Focus Entry Gate (2 Registered + 1 Unknown)", DEMO_FACES_DIR / "scene_entry_gate_blur.jpg"),
+        ("Distant Small Faces CCTV (3 Registered + 1 Unknown)", DEMO_FACES_DIR / "scene_distant_small_faces.jpg"),
         ("Priya Menon — CP-ID-001 (Registered)", DEMO_FACES_DIR / "CP-ID-001.jpg"),
         ("Mei-Ling Zhou — CP-ID-003 (Registered)", DEMO_FACES_DIR / "CP-ID-003.jpg"),
         ("Amara Okafor — CP-ID-005 (Registered)", DEMO_FACES_DIR / "CP-ID-005.jpg"),
@@ -279,11 +290,12 @@ def _render_live_recognition(
     with c_view:
         if res_obj is not None:
             rgb = cv2.cvtColor(res_obj.annotated_bgr, cv2.COLOR_BGR2RGB)
+            lat_txt = f" • ⚡ {res_obj.latency_ms:.1f} ms" if getattr(res_obj, "latency_ms", 0) > 0 else ""
             st.image(
                 rgb,
                 caption=(
                     f"Camera: {meta.get('camera_id', 'CAM-ID-01')} • "
-                    f"Faces: {res_obj.total_faces} ({res_obj.registered_count} green / {res_obj.unknown_count} yellow) • "
+                    f"Faces: {res_obj.total_faces} ({res_obj.registered_count} green / {res_obj.unknown_count} yellow){lat_txt} • "
                     f"{'Logged to SQLite' if meta.get('logged') else 'Preview Only'} • {meta.get('ts', '')}"
                 ),
                 width="stretch",
@@ -463,7 +475,7 @@ def _render_registered_individuals(
                 in_col = "#10B981" if rec["entry_status"] == "INSIDE" else "#64748B"
                 photo_p = Path(str(rec.get("photo_path") or ""))
                 with st.container(border=True):
-                    pcol, icol = st.columns([1.0, 1.8])
+                    pcol, icol = st.columns([0.92, 1.98])
                     with pcol:
                         if photo_p.exists():
                             st.image(str(photo_p), width="stretch")
@@ -475,11 +487,11 @@ def _render_registered_individuals(
                             )
                     with icol:
                         st.markdown(
-                            f"<div style='font-weight:800;font-size:0.95rem;color:#F8FAFC;'>{rec['full_name']}</div>"
-                            f"<div style='font-size:0.76rem;color:#00E5FF;font-family:monospace;'>{rec['person_id']}</div>"
-                            f"<div style='margin-top:4px;display:flex;gap:5px;flex-wrap:wrap;'>"
-                            f"<span class='cp-badge' style='background:{cc}22;color:{cc};border:1px solid {cc}66;font-size:0.65rem;'>{rec['category']}</span>"
-                            f"<span class='cp-badge' style='background:{in_col}22;color:{in_col};border:1px solid {in_col}66;font-size:0.65rem;'>{rec['entry_status']}</span>"
+                            f"<div style='font-weight:800;font-size:0.93rem;color:#F8FAFC;line-height:1.25;'>{_esc(rec['full_name'])}</div>"
+                            f"<div style='font-size:0.74rem;color:#00E5FF;font-family:monospace;margin-top:1px;'>{_esc(rec['person_id'])}</div>"
+                            f"<div style='margin-top:5px;display:flex;gap:4px;flex-wrap:nowrap;align-items:center;'>"
+                            f"<span class='cp-badge' style='background:{cc}22;color:{cc};border:1px solid {cc}66;font-size:0.60rem;padding:2px 6px;white-space:nowrap;'>{_esc(rec['category'])}</span>"
+                            f"<span class='cp-badge' style='background:{in_col}22;color:{in_col};border:1px solid {in_col}66;font-size:0.60rem;padding:2px 6px;white-space:nowrap;'>{_esc(rec['entry_status'])}</span>"
                             f"</div>",
                             unsafe_allow_html=True,
                         )
@@ -488,8 +500,8 @@ def _render_registered_individuals(
                     st.markdown(
                         f"<div style='font-size:0.74rem;color:#CBD5E1;margin-top:4px;'>"
                         f"Age: <strong>{age_txt}</strong> &bull; Visits: <strong>{int(rec['total_visits'])}</strong> &bull; Bio: <strong>{bio_txt}</strong><br>"
-                        f"Registered: {rec['registration_date']} &bull; Last: {_fmt_ts(rec.get('last_seen'))}<br>"
-                        f"Contact: {_mask_contact(str(rec.get('contact_info') or ''), perms['view_contact_pii'])}"
+                        f"Registered: {_esc(rec['registration_date'])} &bull; Last: {_esc(_fmt_ts(rec.get('last_seen')))}<br>"
+                        f"Contact: {_esc(_mask_contact(str(rec.get('contact_info') or ''), perms['view_contact_pii']))}"
                         f"</div>",
                         unsafe_allow_html=True,
                     )
@@ -582,19 +594,19 @@ def _render_individual_search(
                 st.markdown(
                     f"""
                     <div class="cp-panel">
-                      <div style="font-size:1.1rem;font-weight:800;color:#F8FAFC;">{profile['full_name']}
-                        <span style="color:#00E5FF;font-family:monospace;font-size:0.9rem;">({profile['person_id']})</span>
+                      <div style="font-size:1.1rem;font-weight:800;color:#F8FAFC;">{_esc(profile['full_name'])}
+                        <span style="color:#00E5FF;font-family:monospace;font-size:0.9rem;">({_esc(profile['person_id'])})</span>
                       </div>
                       <div style="font-size:0.84rem;color:#CBD5E1;margin-top:6px;line-height:1.65;">
-                        <strong>Category:</strong> {profile['category']} &nbsp;|&nbsp;
-                        <strong>Age:</strong> {profile['age'] if profile['age'] is not None else '—'} &nbsp;|&nbsp;
-                        <strong>Status:</strong> {profile['entry_status']}<br>
-                        <strong>Total Visits:</strong> {profile['total_visits']} &nbsp;|&nbsp;
-                        <strong>Registered:</strong> {profile['registration_date']}<br>
-                        <strong>First Detection:</strong> {_fmt_ts(profile.get('first_detection'))}<br>
-                        <strong>Last Detection:</strong> {_fmt_ts(profile.get('last_detection'))}<br>
-                        <strong>Authorized Contact:</strong> {_mask_contact(str(profile.get('contact_info') or ''), perms['view_contact_pii'])}<br>
-                        <strong>Biometric Security:</strong> <code>{profile.get('encryption_scheme') or 'ERASED'}</code>
+                        <strong>Category:</strong> {_esc(profile['category'])} &nbsp;|&nbsp;
+                        <strong>Age:</strong> {_esc(profile['age'] if profile['age'] is not None else '—')} &nbsp;|&nbsp;
+                        <strong>Status:</strong> {_esc(profile['entry_status'])}<br>
+                        <strong>Total Visits:</strong> {int(profile['total_visits'])} &nbsp;|&nbsp;
+                        <strong>Registered:</strong> {_esc(profile['registration_date'])}<br>
+                        <strong>First Detection:</strong> {_esc(_fmt_ts(profile.get('first_detection')))}<br>
+                        <strong>Last Detection:</strong> {_esc(_fmt_ts(profile.get('last_detection')))}<br>
+                        <strong>Authorized Contact:</strong> {_esc(_mask_contact(str(profile.get('contact_info') or ''), perms['view_contact_pii']))}<br>
+                        <strong>Biometric Security:</strong> <code>{_esc(profile.get('encryption_scheme') or 'ERASED')}</code>
                       </div>
                     </div>
                     """,
@@ -623,16 +635,19 @@ def _render_individual_search(
 
 
 def _render_recognition_analytics(db: CrowdDatabase) -> None:
-    st.markdown("#### D. Recognition Analytics")
+    st.markdown("#### D. Recognition Analytics & Model Benchmarks")
     analytics = db.get_recognition_analytics()
 
-    a1, a2, a3, a4, a5, a6 = st.columns(6)
-    a1.markdown(kpi_card("Recognized", f"{analytics['total_recognized']}", "Total matched hits", "#10B981"), unsafe_allow_html=True)
-    a2.markdown(kpi_card("Unknown", f"{analytics['unknown_detections']}", "Unregistered hits", "#FACC15"), unsafe_allow_html=True)
-    a3.markdown(kpi_card("Unique Matched", f"{analytics['unique_recognized']}", "Distinct identities", "#00E5FF"), unsafe_allow_html=True)
-    a4.markdown(kpi_card("Unique Visitors", f"{analytics['unique_visitors']}", "Deduped track records", "#A78BFA"), unsafe_allow_html=True)
-    a5.markdown(kpi_card("Inside Now", f"{analytics['currently_inside']}", "Entry status: INSIDE", "#38BDF8"), unsafe_allow_html=True)
-    a6.markdown(kpi_card("Registered", f"{analytics['registered_total']}", "Active consented", "#F59E0B"), unsafe_allow_html=True)
+    # Spacious 2x3 KPI grid so labels and subtitles never clip at 1280px
+    r1_1, r1_2, r1_3 = st.columns(3)
+    r1_1.markdown(kpi_card("Recognized Events", f"{analytics['total_recognized']}", "Total matched identity hits", "#10B981"), unsafe_allow_html=True)
+    r1_2.markdown(kpi_card("Unknown Detections", f"{analytics['unknown_detections']}", "Unregistered face detections", "#FACC15"), unsafe_allow_html=True)
+    r1_3.markdown(kpi_card("Unique Matched", f"{analytics['unique_recognized']}", "Distinct recognized identities", "#00E5FF"), unsafe_allow_html=True)
+
+    r2_1, r2_2, r2_3 = st.columns(3)
+    r2_1.markdown(kpi_card("Unique Visitors", f"{analytics['unique_visitors']}", "Deduplicated visitor tracks", "#A78BFA"), unsafe_allow_html=True)
+    r2_2.markdown(kpi_card("Inside Venue Now", f"{analytics['currently_inside']}", "Entry status: INSIDE", "#38BDF8"), unsafe_allow_html=True)
+    r2_3.markdown(kpi_card("Registered Profiles", f"{analytics['registered_total']}", "Active consented templates", "#F59E0B"), unsafe_allow_html=True)
 
     st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
     ch1, ch2 = st.columns(2)
@@ -673,11 +688,47 @@ def _render_recognition_analytics(db: CrowdDatabase) -> None:
         else:
             st.dataframe(analytics["top_participants"], width="stretch", hide_index=True)
 
+    # Quantitative Biometric Stress-Test Benchmark & Multi-Venue Reference Dataset
+    if IDENTITY_BENCHMARK_PATH.exists():
+        st.markdown("---")
+        st.markdown("##### Quantitative Biometric Benchmark (Synthetic Stress-Test Dataset)")
+        try:
+            bm = json.loads(IDENTITY_BENCHMARK_PATH.read_text(encoding="utf-8"))
+            bs = bm["summary"]
+            sp = bm.get("matching_speed_benchmark", {})
+            sp_1k = sp.get("N=1000", {})
+            b1, b2, b3, b4 = st.columns(4)
+            b1.markdown(kpi_card("Rank-1 Accuracy", f"{bs['rank1_accuracy_pct']:.1f}%", f"{bs['total_probes']} CCTV probes", "#10B981"), unsafe_allow_html=True)
+            b2.markdown(kpi_card("Detection Rate", f"{bs['detection_rate_pct']:.1f}%", f"Avg {bs['avg_inference_ms']:.1f} ms/face", "#00E5FF"), unsafe_allow_html=True)
+            b3.markdown(kpi_card("Separation Margin", f"{bs['separation_margin']:.2f}", f"Gen {bs['mean_genuine_sim']:.2f} vs Imp {bs['mean_impostor_sim']:.2f}", "#A78BFA"), unsafe_allow_html=True)
+            b4.markdown(
+                kpi_card(
+                    "BLAS 1:N Speedup",
+                    f"{sp_1k.get('speedup_x', 0):.0f}×",
+                    f"N=1000: {sp_1k.get('vectorized_blas_ms', 0):.3f} ms",
+                    "#38BDF8",
+                ),
+                unsafe_allow_html=True,
+            )
+            st.plotly_chart(plot_identity_robustness_bars(bm.get("perturbations", {})), width="stretch")
+            st.caption(
+                f"Calibrated default threshold: **{bm['models']['default_cosine_threshold']:.2f}** • "
+                f"TAR @ default: **{bs['tar_at_default_pct']:.1f}%** • "
+                f"FAR @ default: **{bs['far_at_default_pct']:.1f}%** • "
+                f"EER: **{bs['eer_pct']:.2f}%** (at {bs['eer_threshold']:.3f}) • "
+                f"Unknown fixture max sim: **{bs['unknown_max_sim']:.3f}** • Synthetic portraits only."
+            )
+        except Exception as exc:
+            st.warning(f"Could not read biometric benchmark report: {exc}")
+
+    if VENUE_SCENARIOS_CSV.exists():
+        with st.expander("📊 Public-Gathering Venue Reference Dataset (6 Archetypes — Zero PII)", expanded=False):
+            st.dataframe(pd.read_csv(VENUE_SCENARIOS_CSV), width="stretch", hide_index=True)
+
 
 def _render_recognition_history(db: CrowdDatabase) -> None:
     st.markdown("#### E. Recognition History Audit Log")
-    all_cams = db.get_recognition_logs(limit=500)
-    cam_choices = ["ALL"] + (sorted(all_cams["camera_id"].dropna().unique().tolist()) if not all_cams.empty else [])
+    cam_choices = ["ALL"] + db.get_recognition_cameras()
 
     hc1, hc2, hc3 = st.columns(3)
     f_status = hc1.selectbox("Recognition Status", ["ALL", "RECOGNIZED", "UNKNOWN"], key="id_hist_status")

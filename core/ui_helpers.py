@@ -934,5 +934,42 @@ def plot_recognition_daily_stats(daily_df: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def plot_identity_robustness_bars(perturbations: dict[str, dict]) -> go.Figure:
+    fig = go.Figure()
+    if perturbations:
+        labels = [k.replace("_", " ").title() for k in perturbations.keys()]
+        tar_vals = [float(v.get("tar_at_thresh_pct", 0.0)) for v in perturbations.values()]
+        mean_sim = [round(float(v.get("mean_cosine_sim", 0.0)) * 100.0, 1) for v in perturbations.values()]
+        fig.add_trace(
+            go.Bar(
+                name="TAR @ Threshold (%)",
+                x=labels,
+                y=tar_vals,
+                marker_color="#10B981",
+                text=[f"{v:.0f}%" for v in tar_vals],
+                textposition="auto",
+            )
+        )
+        fig.add_trace(
+            go.Bar(
+                name="Mean Cosine Sim (%)",
+                x=labels,
+                y=mean_sim,
+                marker_color="#00E5FF",
+                text=[f"{v:.0f}%" for v in mean_sim],
+                textposition="auto",
+            )
+        )
+    layout = _base_layout(title="CCTV Perturbation Robustness (15 Identities × 8 Conditions)", height=290)
+    layout["barmode"] = "group"
+    layout["yaxis"]["range"] = [0, 112]
+    layout["yaxis"]["title"] = "Percentage (%)"
+    layout["margin"] = dict(l=48, r=20, t=46, b=76)
+    layout["xaxis"]["tickangle"] = -20
+    layout["legend"] = dict(orientation="h", yanchor="top", y=-0.30, xanchor="center", x=0.5)
+    fig.update_layout(**layout)
+    return fig
+
+
 
 
