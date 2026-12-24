@@ -305,7 +305,8 @@ def _render_live_recognition(
     f_reg = res_obj.registered_count if res_obj else 0
     f_unk = res_obj.unknown_count if res_obj else 0
     fused_crowd = max(base_crowd, f_tot)
-    dens_level, dens_pct, dens_color = classify_density_level(fused_crowd, max(1, total_cap))
+    dens_pct = (fused_crowd / max(1, total_cap)) * 100.0
+    dens_level, dens_color = classify_density_level(dens_pct)
 
     m1, m2, m3, m4 = st.columns(4)
     m1.markdown(kpi_card("Detected Faces", f"{f_tot}", "Current frame (YuNet)", "#00E5FF"), unsafe_allow_html=True)
