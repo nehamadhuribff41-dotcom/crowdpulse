@@ -392,3 +392,153 @@ def run_whatif_comparison(
         "density_reduction": round(base["peak_density"] - mit["peak_density"], 2),
         "evac_time_saved": round(base["est_evac_sec"] - mit["est_evac_sec"], 1),
     }
+
+
+def simulate_large_scale_venue(
+    crowd_size: int = 2500,
+    entrances: int = 4,
+    exits: int = 4,
+    corridor_width_m: float = 4.5,
+    restricted_pct: float = 10.0,
+    venue_area_m2: float = 1600.0,
+    scenario: str = "emergency_evacuation",  # normal | congestion | bottleneck | emergency_evacuation
+    diversion_pct: float = 35.0,
+    open_emergency_exits: int = 1,
+    throttle_pct: float = 20.0,
+    blocked_exits: int = 0,
+    seed: int = 42,
+) -> dict:
+    """Macro-scale continuum & Fruin-capacity crowd simulator (100 to 10,000 people).
+
+    Uses established pedestrian flow dynamics (SFPE/Fruin effective exit flow rate)
+    to compare normal vs emergency conditions, heatmaps, bottlenecks, and 4 evacuation strategies.
+    Clearly tagged as SIMULATED digital-twin output.
+    """
+    n_pax = int(max(100, min(10_000, crowd_size)))
+    eff_area = max(120.0, float(venue_area_m2) * (1.0 - max(0.0, min(50.0, restricted_pct)) / 100.0))
+    usable_exits = max(1, int(exits) - max(0, min(int(exits) - 1, int(blocked_exits))))
+    rng = np.random.default_rng(seed)
+
+    # Effective discharge capacity (people/min) per corridor meter (Fruin ~72 p/(m*min) free, drops under congestion)
+    def _eval_strategy(
+        name: str,
+        open_ex: int,
+        em_ex: int,
+        div_frac: float,
+        thr_frac: float,
+        panic_pen: float,
+    ) -> dict:
+        total_ex = max(1, open_ex + em_ex)
+        # Flow per exit width (~2.4m standard gate) adjusted by corridor pinch & panic arch-effect
+        eff_exit_width_m = total_ex * min(corridor_width_m * 0.72, 3.2)
+        raw_cap_per_min = eff_exit_width_m * 62.0 * (1.0 + 0.18 * div_frac) / panic_pen
+        # Effective population needing clearance (throttling slows fresh inflow during congestion)
+        eff_demand = n_pax * (1.0 - 0.12 * thr_frac)
+        evac_min = eff_demand / max(15.0, raw_cap_per_min)
+        avg_density = eff_demand / eff_area
+        # Peak bottleneck density scales higher when few exits / narrow corridors / high panic
+        conc_factor = 1.15 + (0.65 / max(1, total_ex)) + (1.4 / max(1.5, corridor_width_m)) + (0.45 * (panic_pen - 1.0))
+        conc_factor *= (1.0 - 0.22 * div_frac) * (1.0 - 0.15 * thr_frac)
+        peak_density = float(np.clip(avg_density * conc_factor, 0.2, 6.8))
+        route_util_pct = float(np.clip((eff_demand / max(1.0, raw_cap_per_min * 6.0)) * 100.0, 5.0, 180.0))
+        safety_score = float(np.clip(100.0 - (peak_density / 4.8) * 75.0 - max(0.0, evac_min - 4.0) * 3.5, 5.0, 98.0))
+        return {
+            "Strategy": name,
+            "Open Exits": total_ex,
+            "Route Cap (pax/min)": round(raw_cap_per_min, 0),
+            "Est. Evac Time (min)": round(evac_min, 2),
+            "Peak Density (p/m²)": round(peak_density, 2),
+            "Route Utilization (%)": round(route_util_pct, 1),
+            "Safety Score (0-100)": round(safety_score, 1),
+        }
+
+    panic_factor = {
+        "normal": 1.0,
+        "congestion": 1.16,
+        "bottleneck": 1.32,
+        "emergency_evacuation": 1.28,
+    }.get(scenario, 1.15)
+
+    strategies = [
+        _eval_strategy("Baseline (No Action)", usable_exits, 0, 0.0, 0.0, panic_factor),
+        _eval_strategy(f"Route Diversion ({int(diversion_pct)}%)", usable_exits, 0, diversion_pct / 100.0, 0.0, panic_factor * 0.92),
+        _eval_strategy(f"Open +{int(open_emergency_exits)} Emergency Exit(s)", usable_exits, int(open_emergency_exits), 0.15, 0.0, panic_factor * 0.90),
+        _eval_strategy("Full Combined Response", usable_exits, int(open_emergency_exits), diversion_pct / 100.0, throttle_pct / 100.0, max(1.0, panic_factor * 0.80)),
+    ]
+
+    # Build 20x32 normal vs emergency spatial heatmaps showing corridors, restricted area, and exit hotspots
+    gh, gw = 20, 32
+    yy, xx = np.mgrid[0:gh, 0:gw]
+    base_avg = n_pax / eff_area
+    normal_hm = np.full((gh, gw), base_avg * 0.55, dtype=np.float32) + rng.normal(0.0, base_avg * 0.05, (gh, gw)).astype(np.float32)
+    emerg_hm = normal_hm.copy()
+
+    # Add central concourse load
+    normal_hm += base_avg * 0.45 * np.exp(-(((xx - gw * 0.5) / 8.0) ** 2 + ((yy - gh * 0.5) / 5.0) ** 2))
+    # Emergency queues concentrate heavily around exits & narrow central choke
+    emerg_hm += base_avg * 1.15 * np.exp(-(((xx - gw * 0.5) / 6.0) ** 2 + ((yy - gh * 0.45) / 4.0) ** 2))
+    for e_i in range(usable_exits):
+        ex_x = (e_i + 0.5) * (gw / usable_exits)
+        ex_y = gh - 2.0
+        amp = base_avg * (1.2 + 0.5 * (panic_factor - 1.0))
+        emerg_hm += amp * np.exp(-(((xx - ex_x) / 3.4) ** 2 + ((yy - ex_y) / 2.6) ** 2))
+
+    # Zero out restricted region (top-right slice scaled by restricted_pct)
+    if restricted_pct > 0:
+        res_cols = max(1, int(gw * (restricted_pct / 100.0) * 1.2))
+        normal_hm[: int(gh * 0.4), gw - res_cols :] = 0.0
+        emerg_hm[: int(gh * 0.4), gw - res_cols :] = 0.0
+
+    normal_hm = np.clip(normal_hm, 0.0, 6.8)
+    emerg_hm = np.clip(emerg_hm, 0.0, 6.8)
+
+    # Identify predicted congestion bottlenecks from emergency grid
+    bottlenecks = []
+    if float(np.max(emerg_hm)) >= 2.0:
+        flat_idx = np.argsort(-emerg_hm.ravel())[:120]
+        picked: list[tuple[int, int]] = []
+        for fi in flat_idx:
+            ry, rx = int(fi // gw), int(fi % gw)
+            if any(abs(ry - py) <= 3 and abs(rx - px) <= 4 for py, px in picked):
+                continue
+            picked.append((ry, rx))
+            d_val = float(emerg_hm[ry, rx])
+            loc = "Exit Queue Zone" if ry >= gh - 5 else ("Central Corridor Choke" if 0.3 * gw <= rx <= 0.7 * gw else "Concourse Side Lane")
+            bottlenecks.append(
+                {
+                    "Hotspot": f"B{len(bottlenecks) + 1}",
+                    "Location": loc,
+                    "Grid (X, Y)": f"({rx}, {ry})",
+                    "Pred. Density (p/m²)": round(d_val, 2),
+                    "Risk Level": "CRITICAL" if d_val >= 3.8 else ("HIGH RISK" if d_val >= 2.5 else "MODERATE"),
+                }
+            )
+            if len(bottlenecks) >= 4:
+                break
+
+    # Evacuation curve over time (remaining people inside under Baseline vs Combined)
+    t_steps = np.linspace(0.0, max(1.0, strategies[0]["Est. Evac Time (min)"] * 1.05), 25)
+    cap_base = max(10.0, strategies[0]["Route Cap (pax/min)"])
+    cap_comb = max(10.0, strategies[3]["Route Cap (pax/min)"])
+    rem_base = np.maximum(0.0, n_pax - cap_base * t_steps)
+    rem_comb = np.maximum(0.0, n_pax * (1.0 - 0.12 * (throttle_pct / 100.0)) - cap_comb * t_steps)
+
+    return {
+        "data_mode": "SIMULATED",
+        "crowd_size": n_pax,
+        "effective_area_m2": round(eff_area, 1),
+        "usable_exits": usable_exits,
+        "blocked_exits": int(blocked_exits),
+        "entrances": int(entrances),
+        "corridor_width_m": float(corridor_width_m),
+        "restricted_pct": float(restricted_pct),
+        "scenario": scenario,
+        "strategies": strategies,
+        "normal_heatmap": normal_hm,
+        "emergency_heatmap": emerg_hm,
+        "bottlenecks": bottlenecks,
+        "curve_min": np.round(t_steps, 2).tolist(),
+        "remaining_baseline": np.round(rem_base, 0).tolist(),
+        "remaining_combined": np.round(rem_comb, 0).tolist(),
+    }
+

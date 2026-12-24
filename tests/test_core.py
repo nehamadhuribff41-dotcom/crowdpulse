@@ -401,7 +401,7 @@ def test_predictive_crowd_analytics_horizons(tmp_path: Path) -> None:
         for i in range(10)
     ]
     report = engine.forecast(zone_reports, timeline, max_capacity=120, data_mode="LIVE_DATA")
-    assert [h.horizon_min for h in report.horizons] == [5, 10, 15, 30]
+    assert [h.horizon_min for h in report.horizons] == [5, 15, 30, 60]
     assert report.historical_samples > 0
     assert len(report.peak_hours) >= 1
     assert all(40.0 <= h.confidence_pct <= 95.0 for h in report.horizons)
@@ -723,4 +723,132 @@ def test_identity_efficiency_scenes_and_benchmark(tmp_path: Path, monkeypatch) -
     fig = plot_identity_robustness_bars(bm["perturbations"])
     assert len(fig.data) == 2
     assert VENUE_SCENARIOS_CSV.exists()
+
+
+def test_abandoned_object_detector_and_human_review(tmp_path: Path) -> None:
+    from core.abandoned_object import run_abandoned_bag_simulation
+
+    db = CrowdDatabase(db_path=tmp_path / "ab.db")
+    results, alerts = run_abandoned_bag_simulation(
+        db=db,
+        camera_id="CAM-GATE-N",
+        zone_id="Z1",
+        dwell_threshold_sec=10.0,
+        owner_radius_px=95.0,
+        log_to_db=True,
+    )
+    assert len(results) == 18
+    assert len(alerts) == 1
+    alert = alerts[0]
+    assert alert["status"] == "PENDING_REVIEW"
+    assert "dangerous" not in alert["review_note"].lower()
+    assert alert["object_category"] == "Backpack"
+
+    # Security staff review transitions: VERIFIED -> RESOLVED / FALSE_POSITIVE
+    aid = int(alert["alert_id"])
+    db.update_abandoned_object_status(aid, "VERIFIED", review_note="Guard dispatched to check backpack")
+    df_v = db.get_abandoned_object_alerts(status="VERIFIED")
+    assert len(df_v) == 1
+    db.update_abandoned_object_status(aid, "FALSE_POSITIVE", review_note="Owner returned immediately")
+    assert len(db.get_abandoned_object_alerts(status="FALSE_POSITIVE")) == 1
+
+
+def test_ml_crowd_prediction_60m_and_sklearn_validation(tmp_path: Path) -> None:
+    from core.predictive_analytics import train_and_evaluate_crowd_models
+    from core.ui_helpers import plot_ml_actual_vs_predicted
+
+    db = CrowdDatabase(db_path=tmp_path / "ml.db")
+    db.seed_locations_and_traffic_if_empty()
+    res = train_and_evaluate_crowd_models(db=db, max_capacity=225, horizon_steps=1)
+    assert res["best_model"] in {"RandomForestRegressor", "GradientBoostingRegressor"}
+    assert "mae" in res["best_metrics"] and "rmse" in res["best_metrics"] and "r2" in res["best_metrics"]
+    assert res["test_samples"] >= 20
+    assert len(res["validation_curve"]) > 10
+    assert not db.get_prediction_model_runs().empty
+    fig = plot_ml_actual_vs_predicted(res["validation_curve"], res["best_model"])
+    assert len(fig.data) == 2
+
+
+def test_large_scale_digital_twin_100_to_10000() -> None:
+    from core.simulation import simulate_large_scale_venue
+    from core.ui_helpers import plot_macro_density_heatmap, plot_macro_evac_curve
+
+    sim_small = simulate_large_scale_venue(crowd_size=100, scenario="normal")
+    sim_large = simulate_large_scale_venue(crowd_size=10000, exits=6, corridor_width_m=5.0, scenario="emergency_evacuation", blocked_exits=1)
+    assert sim_small["crowd_size"] == 100
+    assert sim_large["crowd_size"] == 10000
+    assert sim_large["data_mode"] == "SIMULATED"
+    assert len(sim_large["strategies"]) == 4
+    # Combined response must evacuate faster than baseline
+    assert sim_large["strategies"][3]["Est. Evac Time (min)"] < sim_large["strategies"][0]["Est. Evac Time (min)"]
+    assert sim_large["normal_heatmap"].shape == sim_large["emergency_heatmap"].shape
+    assert len(plot_macro_evac_curve(sim_large).data) == 2
+    assert len(plot_macro_density_heatmap(sim_large["emergency_heatmap"], "Test").data) == 1
+
+
+def test_ai_emergency_assistant_camera_health_and_api(tmp_path: Path) -> None:
+    import json
+    from core.emergency_assistant import AIEmergencyAssistant, compute_safety_score
+    from core.predictive_analytics import PredictiveCrowdAnalytics
+    from core.risk_engine import ZoneRiskReport
+    from core.routing import SmartCrowdRouter
+    from core.service_api import build_status_payload, serialize_status_json
+
+    # Safety score color bands: Green >=80, Yellow 60-79, Orange 35-59, Red <35
+    assert compute_safety_score(10)[1:] == ("Safe", "#10B981")
+    assert compute_safety_score(30)[1:] == ("Moderate", "#FACC15")
+    assert compute_safety_score(55)[1:] == ("High Risk", "#F97316")
+    assert compute_safety_score(85)[1:] == ("Critical", "#EF4444")
+
+    db = CrowdDatabase(db_path=tmp_path / "hub.db")
+    db.seed_locations_and_traffic_if_empty()
+    eid = db.log_camera_health_event("LOC-G2", "OFFLINE", "Signal lost", location_id="LOC-G2", zone_id="Z2", data_mode="SIMULATED")
+    assert len(db.get_camera_health_events(only_unresolved=True)) == 1
+    db.acknowledge_camera_event(eid, resolved=True)
+    assert db.get_camera_health_events(only_unresolved=True).empty
+
+    venue = get_venue_presets()["festival_plaza"]
+    reps = {
+        z.zone_id: ZoneRiskReport(
+            zone_id=z.zone_id, zone_name=z.name, risk_score=82.0 if z.zone_id == "Z2" else 20.0,
+            risk_level="CRITICAL" if z.zone_id == "Z2" else "SAFE",
+            risk_color="#EF4444" if z.zone_id == "Z2" else "#10B981",
+            density_ppm2=3.6 if z.zone_id == "Z2" else 0.7, count=48 if z.zone_id == "Z2" else 12,
+            los_grade="E" if z.zone_id == "Z2" else "B", los_label="Dense" if z.zone_id == "Z2" else "Free",
+            crowd_pressure=2.8, mean_speed_mps=0.5, direction_entropy=0.4,
+            counter_flow_score=0.2, stagnation_score=0.5, net_inflow_rate=0.5,
+            anomaly_score=0.6, behavior_tag="SURGE" if z.zone_id == "Z2" else "NORMAL",
+            trend_per_min=2.0, eta_critical_sec=0 if z.zone_id == "Z2" else None,
+            components={}, forecasts=[],
+        )
+        for z in venue.zones
+    }
+    pred = PredictiveCrowdAnalytics(db=db).forecast(reps, [], max_capacity=225, data_mode="DEMO_MODE")
+    router = SmartCrowdRouter(venue)
+    exits = router.get_exit_statuses(reps)
+    plan = router.zone_evacuation_plan(reps)
+    asst = AIEmergencyAssistant()
+
+    for q, must_contain in [
+        ("Which zone has the highest crowd density?", "Z2"),
+        ("How many people are currently inside?", "Current Occupancy"),
+        ("Which exit has the lowest congestion?", "lowest congestion"),
+        ("What are the predicted crowd conditions in 15 minutes?", "+15 min"),
+        ("Are there any active emergency incidents?", "Unattended Object"),
+        ("What evacuation strategy is recommended?", "Throttle inflow"),
+    ]:
+        rep = asst.answer(
+            q, reps, pred_report=pred, exit_statuses=exits, evac_plan=plan,
+            locations_df=db.list_locations(), overall_risk=82.0, data_mode="DEMO_MODE",
+        )
+        assert "SIMULATED / DEMO MODE" in rep.answer_markdown
+        assert must_contain.lower() in rep.answer_markdown.lower(), f"Failed on query: {q} -> {rep.answer_markdown}"
+
+    # Unified incident timeline & REST JSON API snapshot
+    uni_df = db.get_unified_incident_records()
+    assert not uni_df.empty
+    payload = build_status_payload(db, data_mode="DEMO_MODE")
+    assert payload["service"] == "CrowdPulse"
+    assert json.loads(serialize_status_json(db))["occupancy"]["current_occupancy"] >= 0
+
 

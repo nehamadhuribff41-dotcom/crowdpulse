@@ -971,5 +971,86 @@ def plot_identity_robustness_bars(perturbations: dict[str, dict]) -> go.Figure:
     return fig
 
 
+def plot_ml_actual_vs_predicted(curve_rows: list[dict], model_name: str = "ML Model") -> go.Figure:
+    fig = go.Figure()
+    if curve_rows:
+        df = pd.DataFrame(curve_rows)
+        fig.add_trace(
+            go.Scatter(
+                x=df["step"],
+                y=df["actual"],
+                mode="lines+markers",
+                name="Actual Occupancy",
+                line=dict(color="#10B981", width=2.2),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=df["step"],
+                y=df["predicted"],
+                mode="lines+markers",
+                name=f"Predicted ({model_name})",
+                line=dict(color="#00E5FF", width=2.2, dash="dash"),
+            )
+        )
+    layout = _base_layout(title=f"Chronological Test Validation — Actual vs. Predicted ({model_name})", height=290)
+    layout["xaxis"]["title"] = "Held-Out Test Hour Index"
+    layout["yaxis"]["title"] = "Crowd Count"
+    layout["margin"] = dict(l=48, r=20, t=46, b=58)
+    fig.update_layout(**layout)
+    return fig
+
+
+def plot_macro_evac_curve(sim_res: dict) -> go.Figure:
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=sim_res["curve_min"],
+            y=sim_res["remaining_baseline"],
+            mode="lines+markers",
+            name="Baseline (No Action)",
+            line=dict(color="#EF4444", width=2.6),
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=sim_res["curve_min"],
+            y=sim_res["remaining_combined"],
+            mode="lines+markers",
+            name="Full Combined Response",
+            line=dict(color="#10B981", width=2.6, dash="dash"),
+        )
+    )
+    layout = _base_layout(title=f"Large-Scale Evacuation Curve ({sim_res['crowd_size']:,} People — SIMULATED)", height=290)
+    layout["xaxis"]["title"] = "Elapsed Evacuation Time (minutes)"
+    layout["yaxis"]["title"] = "People Remaining Inside"
+    layout["margin"] = dict(l=54, r=20, t=46, b=58)
+    fig.update_layout(**layout)
+    return fig
+
+
+def plot_macro_density_heatmap(grid: np.ndarray, title: str) -> go.Figure:
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=np.flipud(grid),
+            colorscale=[
+                [0.0, "#10B981"],
+                [0.32, "#FACC15"],
+                [0.60, "#F97316"],
+                [1.0, "#EF4444"],
+            ],
+            zmin=0.0,
+            zmax=5.0,
+            colorbar=dict(title=dict(text="p/m²", font=dict(color="#CBD5E1", size=10)), tickfont=dict(color="#94A3B8", size=9), len=0.85),
+        )
+    )
+    layout = _base_layout(title=title, height=265)
+    layout["margin"] = dict(l=16, r=16, t=42, b=16)
+    layout["xaxis"]["showticklabels"] = False
+    layout["yaxis"]["showticklabels"] = False
+    fig.update_layout(**layout)
+    return fig
+
+
 
 

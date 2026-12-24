@@ -33,15 +33,17 @@ from config.venues import get_venue_presets, make_custom_grid_venue
 from core.alerts import build_incident_report_html
 from core.coordinators import CHANNELS, CoordinatorManager
 from core.database import CrowdDatabase
+from core.emergency_assistant import compute_safety_score
 from core.emergency_detector import EmergencyThresholds
 from core.face_engine import DEFAULT_COSINE_THRESHOLD, FaceRecognitionEngine
 from core.identity_manager import IdentityManager
 from core.identity_ui import render_identity_management_tab
 from core.people_counter import BidirectionalPeopleCounter, classify_density_level, encode_frames_h264
-from core.predictive_analytics import PredictiveCrowdAnalytics
+from core.predictive_analytics import PredictiveCrowdAnalytics, train_and_evaluate_crowd_models
 from core.report_generator import generate_incident_pdf, generate_session_pdf
 from core.routing import SmartCrowdRouter
-from core.simulation import CrowdSimulator, SimulationParams, run_whatif_comparison
+from core.safety_hub_ui import render_safety_hub_tab
+from core.simulation import CrowdSimulator, SimulationParams, run_whatif_comparison, simulate_large_scale_venue
 from core.ui_helpers import (
     inject_css,
     kpi_card,
@@ -52,6 +54,9 @@ from core.ui_helpers import (
     plot_kaggle_model_comparison,
     plot_live_timeline,
     plot_location_occupancy_bars,
+    plot_macro_density_heatmap,
+    plot_macro_evac_curve,
+    plot_ml_actual_vs_predicted,
     plot_peak_hours_bars,
     plot_predictive_horizons,
     plot_risk_components_radar,
@@ -400,11 +405,12 @@ render_hero(
 # ---------------------------------------------------------------------------
 # Main Tabs
 # ---------------------------------------------------------------------------
-tab_live, tab_counter, tab_identity, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
+tab_live, tab_counter, tab_identity, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
         "📡 Live Command Center",
         "👥 Face & People Counter",
         "🆔 Face Recognition & Identity Management",
+        "🤖 Safety, Objects & AI Assistant",
         "📈 Predictive Risks & Alerts",
         "🧭 Smart Routing & Actions",
         "📱 Zone Coordinators",
@@ -413,23 +419,42 @@ tab_live, tab_counter, tab_identity, tab_pred, tab_route, tab_coord, tab_sim, ta
     ]
 )
 
+# Pre-load cross-module alerts once per rerun for unified Command Center visibility
+_ab_pending_df = db.get_abandoned_object_alerts(status="PENDING_REVIEW", limit=40)
+_cam_offline_df = db.get_camera_health_events(only_unresolved=True, limit=40)
+_safety_score_top, _safety_lbl_top, _safety_col_top = compute_safety_score(last_res.summary["overall_risk"])
+
 # =========================== TAB 1: LIVE COMMAND CENTER ===========================
 with tab_live:
-    # Explicit data-source provenance pill (never disguise DEMO MODE as live camera counts)
+    # Explicit data-source provenance & anonymous tracking pill
     mode_badge_col = "#F59E0B" if current_data_mode == "DEMO_MODE" else "#10B981"
     mode_badge_lbl = (
-        "DEMO MODE — Live Physics Simulation (switch Video Feed Source to Pre-Recorded Video or Live Camera / RTSP for real feeds)"
+        "SIMULATED / DEMO MODE — Physics Simulation (switch Video Feed Source to Pre-Recorded Video or Live Camera / RTSP for real feeds)"
         if current_data_mode == "DEMO_MODE"
         else f"LIVE DATA — Processing Real Video / Camera Feed ({source_mode})"
     )
     st.markdown(
-        f"<div style='background:{mode_badge_col}18;border:1px solid {mode_badge_col}66;border-radius:8px;"
-        f"padding:6px 12px;margin-bottom:10px;font-size:0.79rem;color:{mode_badge_col};font-weight:700;'>"
-        f"{'🧪 ' if current_data_mode == 'DEMO_MODE' else '📡 '}{mode_badge_lbl}</div>",
+        f"<div style='display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;"
+        f"background:{mode_badge_col}18;border:1px solid {mode_badge_col}66;border-radius:8px;"
+        f"padding:6px 12px;margin-bottom:8px;font-size:0.78rem;color:{mode_badge_col};font-weight:700;'>"
+        f"<span>{'🧪 ' if current_data_mode == 'DEMO_MODE' else '📡 '}{mode_badge_lbl}</span>"
+        f"<span style='color:#38BDF8;'>🛡️ ANONYMOUS TRACKING (No Facial Identity Stored in Live Crowd Pipeline)</span>"
+        f"</div>",
         unsafe_allow_html=True,
     )
 
-    # Expanded Admin Command-Center KPI matrix (2 rows x 4 cards)
+    # Compact Centralized Command Filters (Venue shown in sidebar; Camera, Zone, Time Period inline)
+    with st.expander("🎛️ Command Center Filters (Camera, Zone, Time Period)", expanded=False):
+        fl1, fl2, fl3 = st.columns(3)
+        _cam_filter_opts = ["ALL"] + (_locs_top["location_id"].tolist() if (not _locs_top.empty and "location_id" in _locs_top.columns) else ["LOC-G1"])
+        _sel_cam_filter = fl1.selectbox("Camera Filter", _cam_filter_opts, key="cc_cam_filter")
+        _sel_zone_filter = fl2.selectbox("Zone Filter", ["ALL"] + [z.zone_id for z in venue.zones], key="cc_zone_filter")
+        _sel_time_filter = fl3.selectbox("Time Period", ["Live Session", "Last 1 Hour", "Last 24 Hours", "Last 7 Days"], key="cc_time_filter")
+        if _sel_zone_filter != "ALL" and _sel_zone_filter in last_res.zone_reports:
+            zr = last_res.zone_reports[_sel_zone_filter]
+            st.caption(f"Filtered Zone **{zr.zone_name} ({zr.zone_id})**: {zr.count} pax • {zr.density_ppm2:.2f} p/m² • Risk {zr.risk_score:.0f}/100 ({zr.risk_level}) • Camera: `{_sel_cam_filter}` • Window: `{_sel_time_filter}`")
+
+    # Expanded Admin Command-Center KPI matrix (3 rows x 4 cards)
     eta = last_res.summary.get("eta_critical_sec")
     eta_text = "BREACHED" if eta == 0 else (f"~{eta}s" if eta else ">15m")
     eta_color = "#EF4444" if eta == 0 else ("#F59E0B" if (eta and eta < 120) else "#10B981")
@@ -437,31 +462,30 @@ with tab_live:
     high_risk_zones = [r.zone_id for r in last_res.zone_reports.values() if r.risk_score >= 60]
     p15 = next((h for h in pred_report.horizons if h.horizon_min == 15), None)
     active_em_count = len(_active_incidents_df)
+    _off_cam_n = int((_cam_offline_df["status"] == "OFFLINE").sum()) if not _cam_offline_df.empty else 0
+    _evac_status = "EVACUATE" if _safety_score_top < 35 else ("STANDBY" if _safety_score_top < 60 else "NORMAL")
+    _evac_col = "#EF4444" if _evac_status == "EVACUATE" else ("#F97316" if _evac_status == "STANDBY" else "#10B981")
+    _cap_util_pct = (last_res.summary["total_count"] / max(1, _total_cap_top)) * 100.0
 
     k1, k2, k3, k4 = st.columns(4)
     k1.markdown(
-        kpi_card("Total Crowd", f"{last_res.summary['total_count']} pax", f"{len(venue.zones)} monitored zones", "#00E5FF"),
+        kpi_card("Safety Score (0-100)", f"{_safety_score_top:.0f}", f"{_safety_lbl_top} · Risk {last_res.summary['overall_risk']:.0f}", _safety_col_top),
         unsafe_allow_html=True,
     )
     k2.markdown(
-        kpi_card("Gate Entries / Exits", f"{_total_in_top} / {_total_out_top}", f"Net gate flow: {_total_in_top - _total_out_top:+d}", "#3B82F6"),
+        kpi_card("Total Crowd", f"{last_res.summary['total_count']} pax", f"{_cap_util_pct:.0f}% of {_total_cap_top} cap", "#00E5FF"),
         unsafe_allow_html=True,
     )
     k3.markdown(
-        kpi_card(
-            "Peak Density",
-            f"{last_res.summary['peak_density']:.2f} /m²",
-            f"LOS {peak_z_rep.los_grade} · {peak_z_rep.los_label}",
-            "#EF4444" if last_res.summary["peak_density"] >= 4.0 else ("#F97316" if last_res.summary["peak_density"] >= 2.0 else ("#FACC15" if last_res.summary["peak_density"] >= 1.0 else "#10B981")),
-        ),
+        kpi_card("Gate Entries / Exits", f"{_total_in_top} / {_total_out_top}", f"Net gate flow: {_total_in_top - _total_out_top:+d}", "#3B82F6"),
         unsafe_allow_html=True,
     )
     k4.markdown(
         kpi_card(
-            "High-Risk Zones",
-            f"{len(high_risk_zones)}",
-            f"{', '.join(high_risk_zones) if high_risk_zones else 'All zones safe'}",
-            "#EF4444" if high_risk_zones else "#10B981",
+            "Peak Density",
+            f"{last_res.summary['peak_density']:.2f} /m²",
+            f"{peak_z_rep.zone_id} · LOS {peak_z_rep.los_grade}",
+            "#EF4444" if last_res.summary["peak_density"] >= 4.0 else ("#F97316" if last_res.summary["peak_density"] >= 2.0 else ("#FACC15" if last_res.summary["peak_density"] >= 1.0 else "#10B981")),
         ),
         unsafe_allow_html=True,
     )
@@ -480,22 +504,27 @@ with tab_live:
         kpi_card(
             "Emergency Alerts",
             f"{active_em_count}",
-            f"Venue Risk: {last_res.summary['overall_risk']:.0f}/100 ({last_res.summary['risk_level']})",
+            f"High-Risk: {', '.join(high_risk_zones) if high_risk_zones else 'None'}",
             "#EF4444" if active_em_count > 0 else "#10B981",
         ),
         unsafe_allow_html=True,
     )
     m3.markdown(
         kpi_card(
-            "Camera Monitoring",
-            f"{_cams_ready_top}/{_cams_total_top} READY" if _cams_online_top == 0 else f"{_cams_online_top}/{_cams_total_top} LIVE",
-            f"{_cams_online_top} active · {len(last_res.hotspots)} hotspots",
-            "#10B981" if _cams_ready_top == _cams_total_top and _cams_total_top > 0 else "#F59E0B",
+            "Unattended Objects",
+            f"{len(_ab_pending_df)}",
+            "Human review required" if not _ab_pending_df.empty else "Clear — none pending",
+            "#F97316" if not _ab_pending_df.empty else "#10B981",
         ),
         unsafe_allow_html=True,
     )
     m4.markdown(
-        kpi_card("Time to Critical", eta_text, f"Speed {last_res.summary['avg_speed']:.2f} m/s", eta_color),
+        kpi_card(
+            "Cameras / Evac",
+            f"{max(0, _cams_ready_top - _off_cam_n)}/{_cams_total_top} UP",
+            f"Evac: {_evac_status} · ETA {eta_text}",
+            _evac_col if _off_cam_n == 0 else "#EF4444",
+        ),
         unsafe_allow_html=True,
     )
 
@@ -912,6 +941,47 @@ with tab_pred:
             )
 
     st.markdown("---")
+    st.markdown("### 🤖 ML Crowd Prediction Training & Validation (Scikit-Learn)")
+    st.caption(
+        "Trains **RandomForestRegressor** and **GradientBoostingRegressor** on a strict chronological 75/25 split "
+        "(using real SQLite crossing history when ≥48 hourly buckets exist, otherwise clearly labeled **SIMULATED** seasonal backfill)."
+    )
+    ml_c1, ml_c2 = st.columns([1.2, 2.8])
+    if ml_c1.button("▶ Train & Evaluate ML Models", type="primary", width="stretch", key="ml_train_btn"):
+        with st.spinner("Training RandomForest & GradientBoosting on chronological split..."):
+            ml_res = train_and_evaluate_crowd_models(db=db, max_capacity=max(_total_cap_top, 225), horizon_steps=1)
+            st.session_state["ml_pred_eval"] = ml_res
+            st.toast(f"Best model: {ml_res['best_model']} (MAE {ml_res['best_metrics']['mae']:.2f})")
+    ml_eval = st.session_state.get("ml_pred_eval")
+    if ml_eval:
+        bm = ml_eval["best_metrics"]
+        ml_c2.success(
+            f"Best: **{ml_eval['best_model']}** • Source: `{ml_eval['dataset_source']}` • "
+            f"Test MAE: **{bm['mae']:.2f}** | RMSE: **{bm['rmse']:.2f}** | R²: **{bm['r2']:.3f}** "
+            f"({ml_eval['test_samples']} held-out hours)"
+        )
+        mc1, mc2 = st.columns([1.0, 1.8])
+        with mc1:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {"Model": mname, **mvals}
+                        for mname, mvals in ml_eval["models"].items()
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+        with mc2:
+            st.plotly_chart(plot_ml_actual_vs_predicted(ml_eval["validation_curve"], ml_eval["best_model"]), width="stretch")
+    else:
+        ml_runs = db.get_prediction_model_runs(limit=3)
+        if not ml_runs.empty:
+            ml_c2.info(f"Last trained: **{ml_runs.iloc[0]['model_name']}** ({ml_runs.iloc[0]['dataset_source']}) — Test MAE {ml_runs.iloc[0]['mae']:.2f}, R² {ml_runs.iloc[0]['r2']:.3f}")
+        else:
+            ml_c2.info("Click **Train & Evaluate ML Models** to run chronological validation and plot Actual vs. Predicted.")
+
+    st.markdown("---")
     ah1, ah2 = st.columns([3.0, 1.2])
     ah1.markdown("### Early Warning Alert Log")
     if ah2.button("✅ Acknowledge All Alerts", width="stretch"):
@@ -1188,6 +1258,53 @@ with tab_sim:
             col_ui.plotly_chart(fig_sc, width="stretch")
     else:
         st.info("Click **Run Side-by-Side What-If Simulation** above to evaluate congestion mitigation strategies.")
+
+    st.markdown("---")
+    st.markdown("### 🏟️ Large-Scale Virtual Venue Digital Twin (100 – 10,000 People — SIMULATED)")
+    st.caption(
+        "Configure entrances, exits, corridor widths, and restricted areas to simulate **normal, congestion, bottleneck, and emergency evacuation** "
+        "scenarios up to **10,000 people** using Fruin pedestrian flow dynamics."
+    )
+    lc1, lc2, lc3, lc4 = st.columns(4)
+    ms_crowd = lc1.slider("Simulated Crowd Size", 100, 10000, 2500, 100, key="ms_crowd")
+    ms_entrances = lc2.number_input("Entrances", 1, 12, 4, key="ms_ent")
+    ms_exits = lc3.number_input("Total Exits", 1, 12, 4, key="ms_ex")
+    ms_blocked = lc4.number_input("Blocked Exits", 0, max(0, int(ms_exits) - 1), 0, key="ms_blk")
+    lc5, lc6, lc7, lc8 = st.columns(4)
+    ms_area = lc5.slider("Venue Area (m²)", 400, 8000, 1800, 100, key="ms_area")
+    ms_corr = lc6.slider("Corridor Width (m)", 1.8, 10.0, 4.5, 0.2, key="ms_corr")
+    ms_restr = lc7.slider("Restricted Area (%)", 0, 45, 10, 5, key="ms_restr")
+    ms_scen = lc8.selectbox("Scenario", ["normal", "congestion", "bottleneck", "emergency_evacuation"], index=3, format_func=lambda s: s.replace("_", " ").title(), key="ms_scen")
+
+    if st.button("▶ Run Large-Scale Digital Twin (100–10,000)", type="primary", key="ms_run_btn"):
+        st.session_state["macro_sim_res"] = simulate_large_scale_venue(
+            crowd_size=int(ms_crowd),
+            entrances=int(ms_entrances),
+            exits=int(ms_exits),
+            corridor_width_m=float(ms_corr),
+            restricted_pct=float(ms_restr),
+            venue_area_m2=float(ms_area),
+            scenario=ms_scen,
+            blocked_exits=int(ms_blocked),
+        )
+
+    macro_res = st.session_state.get("macro_sim_res")
+    if macro_res:
+        mh1, mh2 = st.columns(2)
+        mh1.plotly_chart(plot_macro_density_heatmap(macro_res["normal_heatmap"], f"Normal Conditions Heatmap ({macro_res['crowd_size']:,} pax)"), width="stretch")
+        mh2.plotly_chart(plot_macro_density_heatmap(macro_res["emergency_heatmap"], f"Emergency Conditions Heatmap ({macro_res['scenario'].replace('_', ' ').title()})"), width="stretch")
+
+        st.markdown("**Evacuation Strategy Comparison (Route Capacity, Time & Safety Score)**")
+        st.dataframe(pd.DataFrame(macro_res["strategies"]), width="stretch", hide_index=True)
+
+        ec1, ec2 = st.columns([1.45, 1.0])
+        ec1.plotly_chart(plot_macro_evac_curve(macro_res), width="stretch")
+        with ec2:
+            st.markdown("**Predicted Congestion Bottlenecks**")
+            if macro_res["bottlenecks"]:
+                st.dataframe(pd.DataFrame(macro_res["bottlenecks"]), width="stretch", hide_index=True)
+            else:
+                st.success("No severe congestion hotspots (>2.0 p/m²) predicted for this configuration.")
 
 
 # =========================== TAB 5: HISTORICAL ANALYTICS ===========================
@@ -1972,6 +2089,21 @@ with tab_counter:
                 mime="text/csv",
                 key="dl_cross_csv",
             )
+    if not hourly_df.empty and "entries" in hourly_df.columns:
+        _ent = hourly_df["entries"].astype(float)
+        _mu = float(_ent.mean())
+        _sd = float(_ent.std()) if len(_ent) > 1 else 0.0
+        _anoms = hourly_df[_ent > (_mu + 1.8 * max(1.0, _sd))]
+        if not _anoms.empty:
+            _pk_lbls = ", ".join(str(x) for x in _anoms["hour_label"].head(4).tolist())
+            st.warning(f"⚡ **Unusual Entry Pattern Detected:** Significant entry spike(s) above baseline (`>{_mu + 1.8 * max(1.0, _sd):.0f}` entries/hr) at **{_pk_lbls}**.")
+        st.download_button(
+            "⬇️ Export Hourly Flow Summary (CSV)",
+            data=hourly_df.to_csv(index=False).encode("utf-8"),
+            file_name="crowdpulse_hourly_flow_summary.csv",
+            mime="text/csv",
+            key="dl_hourly_csv",
+        )
 
     st.markdown("---")
 
@@ -2075,6 +2207,18 @@ with tab_counter:
 # =========================== TAB 8: FACE RECOGNITION & IDENTITY MANAGEMENT ===========================
 with tab_identity:
     render_identity_management_tab(db, id_mgr, last_res)
+
+
+# =========================== TAB 9: SAFETY, OBJECTS & AI ASSISTANT ===========================
+with tab_safety:
+    render_safety_hub_tab(
+        db=db,
+        venue=venue,
+        last_res=last_res,
+        pred_report=pred_report,
+        data_mode=current_data_mode,
+        closed_zones=st.session_state["closed_zones"],
+    )
 
 
 
