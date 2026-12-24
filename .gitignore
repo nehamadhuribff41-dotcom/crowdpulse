@@ -15,6 +15,7 @@ env/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/.biometric.key
 data/faces/
 data/uploads/
 data/outputs/

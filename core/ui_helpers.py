@@ -883,4 +883,56 @@ def plot_predictive_horizons(pred_report) -> go.Figure:
     return fig
 
 
+def plot_recognition_top_participants(top_df: pd.DataFrame) -> go.Figure:
+    fig = go.Figure()
+    if not top_df.empty:
+        fig.add_trace(
+            go.Bar(
+                x=top_df["detections"],
+                y=[f"{r['full_name']} ({r['person_id']})" for _, r in top_df.iterrows()],
+                orientation="h",
+                marker_color="#10B981",
+                text=[f"{int(r['detections'])} hits" for _, r in top_df.iterrows()],
+                textposition="auto",
+                hovertemplate="%{y}<br>Detections: %{x}<extra></extra>",
+            )
+        )
+    layout = _base_layout(title="Most Frequently Detected Registered Participants", height=300)
+    layout["margin"] = dict(l=185, r=24, t=46, b=40)
+    layout["xaxis"]["title"] = "Recognition Events"
+    layout["yaxis"]["autorange"] = "reversed"
+    fig.update_layout(**layout)
+    return fig
+
+
+def plot_recognition_daily_stats(daily_df: pd.DataFrame) -> go.Figure:
+    fig = go.Figure()
+    if not daily_df.empty:
+        fig.add_trace(
+            go.Bar(
+                name="Recognized",
+                x=daily_df["date_bucket"],
+                y=daily_df["recognized"],
+                marker_color="#10B981",
+            )
+        )
+        fig.add_trace(
+            go.Bar(
+                name="Unknown",
+                x=daily_df["date_bucket"],
+                y=daily_df["unknown"],
+                marker_color="#FACC15",
+            )
+        )
+    layout = _base_layout(title="Daily Recognition Statistics (Recognized vs. Unknown)", height=300)
+    layout["barmode"] = "stack"
+    layout["xaxis"]["title"] = "Date (UTC)"
+    layout["yaxis"]["title"] = "Detections"
+    layout["margin"] = dict(l=48, r=20, t=46, b=58)
+    layout["legend"] = dict(orientation="h", yanchor="top", y=-0.20, xanchor="center", x=0.5)
+    fig.update_layout(**layout)
+    return fig
+
+
+
 

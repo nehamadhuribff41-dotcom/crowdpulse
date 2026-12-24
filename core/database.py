@@ -249,6 +249,90 @@ class CrowdDatabase:
                     updated_at TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS persons (
+                    person_id TEXT PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    age INTEGER,
+                    category TEXT NOT NULL,
+                    contact_info TEXT DEFAULT '',
+                    entry_status TEXT DEFAULT 'OUTSIDE',
+                    registration_date TEXT NOT NULL,
+                    last_seen TEXT,
+                    total_visits INTEGER DEFAULT 0,
+                    photo_path TEXT DEFAULT '',
+                    is_demo INTEGER DEFAULT 0,
+                    active INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS face_profiles (
+                    profile_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id TEXT NOT NULL UNIQUE,
+                    embedding_enc TEXT NOT NULL,
+                    embedding_dim INTEGER NOT NULL,
+                    model_name TEXT NOT NULL,
+                    encryption_scheme TEXT NOT NULL,
+                    consent_active INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (person_id) REFERENCES persons(person_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS recognition_logs (
+                    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id TEXT,
+                    recognized_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    confidence REAL DEFAULT 0.0,
+                    camera_id TEXT DEFAULT 'CAM-ID-01',
+                    track_id TEXT DEFAULT '',
+                    ts_iso TEXT NOT NULL,
+                    date_bucket TEXT NOT NULL,
+                    hour_bucket INTEGER NOT NULL,
+                    is_demo INTEGER DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS visitor_tracking (
+                    visit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id TEXT,
+                    track_id TEXT NOT NULL,
+                    camera_id TEXT DEFAULT 'CAM-ID-01',
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    frame_hits INTEGER DEFAULT 1,
+                    status TEXT DEFAULT 'ACTIVE',
+                    date_bucket TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS entry_exit_logs (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id TEXT NOT NULL,
+                    full_name TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    gate_id TEXT DEFAULT 'LOC-G1',
+                    camera_id TEXT DEFAULT 'CAM-ID-01',
+                    confidence REAL DEFAULT 0.0,
+                    ts_iso TEXT NOT NULL,
+                    date_bucket TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS consent_records (
+                    consent_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id TEXT NOT NULL,
+                    consent_status TEXT NOT NULL,
+                    consent_note TEXT DEFAULT '',
+                    recorded_by TEXT DEFAULT 'ADMIN',
+                    recorded_at TEXT NOT NULL,
+                    withdrawn_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS identity_auth_creds (
+                    role TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_zone_metrics_session ON zone_metrics(session_id, elapsed_sec);
                 CREATE INDEX IF NOT EXISTS idx_telemetry_session ON telemetry_snapshots(session_id, elapsed_sec);
                 CREATE INDEX IF NOT EXISTS idx_alerts_session ON alerts(session_id, acknowledged);
@@ -258,6 +342,10 @@ class CrowdDatabase:
                 CREATE INDEX IF NOT EXISTS idx_sightings_loc ON face_sightings(location_id, date_bucket);
                 CREATE INDEX IF NOT EXISTS idx_cap_alerts_ack ON capacity_alerts(location_id, acknowledged);
                 CREATE INDEX IF NOT EXISTS idx_incidents_status ON emergency_incidents(status, detected_at);
+                CREATE INDEX IF NOT EXISTS idx_rec_logs_person_date ON recognition_logs(person_id, date_bucket);
+                CREATE INDEX IF NOT EXISTS idx_visitor_track_date ON visitor_tracking(track_id, date_bucket);
+                CREATE INDEX IF NOT EXISTS idx_entry_exit_person ON entry_exit_logs(person_id, ts_iso);
+                CREATE INDEX IF NOT EXISTS idx_consent_person ON consent_records(person_id, consent_status);
                 """
             )
 
@@ -1466,6 +1554,428 @@ class CrowdDatabase:
                 "UPDATE emergency_incidents SET status = 'ACKNOWLEDGED', updated_at = ? WHERE status = 'ACTIVE'",
                 (ts,),
             )
+
+    # ------------------------------------------------------------------
+    # Identity Management, Encrypted Biometrics, Consent & RBAC Auth
+    # ------------------------------------------------------------------
+    def get_auth_hash(self, role: str) -> Optional[str]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT password_hash FROM identity_auth_creds WHERE role = ?",
+                (role.upper(),),
+            ).fetchone()
+            return str(row["password_hash"]) if row else None
+
+    def set_auth_hash(self, role: str, password_hash: str) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO identity_auth_creds (role, password_hash, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(role) DO UPDATE SET password_hash = excluded.password_hash, updated_at = excluded.updated_at
+                """,
+                (role.upper(), password_hash, ts),
+            )
+
+    def upsert_person(self, rec: dict[str, Any]) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO persons
+                (person_id, full_name, age, category, contact_info, entry_status,
+                 registration_date, last_seen, total_visits, photo_path, is_demo, active,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(person_id) DO UPDATE SET
+                    full_name = excluded.full_name,
+                    age = excluded.age,
+                    category = excluded.category,
+                    contact_info = excluded.contact_info,
+                    entry_status = excluded.entry_status,
+                    photo_path = CASE WHEN excluded.photo_path != '' THEN excluded.photo_path ELSE persons.photo_path END,
+                    active = excluded.active,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rec["person_id"],
+                    rec["full_name"],
+                    rec.get("age"),
+                    rec.get("category", "Visitor"),
+                    rec.get("contact_info", ""),
+                    rec.get("entry_status", "OUTSIDE"),
+                    rec.get("registration_date", ts[:10]),
+                    rec.get("last_seen"),
+                    int(rec.get("total_visits", 0)),
+                    rec.get("photo_path", ""),
+                    int(rec.get("is_demo", 0)),
+                    int(rec.get("active", 1)),
+                    rec.get("created_at", ts),
+                    ts,
+                ),
+            )
+
+    def update_person_info(
+        self,
+        person_id: str,
+        full_name: str,
+        age: Optional[int],
+        category: str,
+        contact_info: str,
+        entry_status: str,
+    ) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE persons
+                SET full_name = ?, age = ?, category = ?, contact_info = ?, entry_status = ?, updated_at = ?
+                WHERE person_id = ?
+                """,
+                (full_name.strip(), age, category.strip(), contact_info.strip(), entry_status.strip(), ts, person_id),
+            )
+
+    def upsert_face_profile(
+        self,
+        person_id: str,
+        embedding_enc: str,
+        embedding_dim: int,
+        model_name: str = "SFace-2021dec",
+        encryption_scheme: str = "fernet-aes128-hmac-sha256",
+        consent_active: int = 1,
+    ) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO face_profiles
+                (person_id, embedding_enc, embedding_dim, model_name, encryption_scheme, consent_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(person_id) DO UPDATE SET
+                    embedding_enc = excluded.embedding_enc,
+                    embedding_dim = excluded.embedding_dim,
+                    model_name = excluded.model_name,
+                    encryption_scheme = excluded.encryption_scheme,
+                    consent_active = excluded.consent_active,
+                    updated_at = excluded.updated_at
+                """,
+                (person_id, embedding_enc, int(embedding_dim), model_name, encryption_scheme, int(consent_active), ts, ts),
+            )
+
+    def record_consent(
+        self,
+        person_id: str,
+        consent_status: str = "GRANTED",
+        consent_note: str = "",
+        recorded_by: str = "ADMIN",
+    ) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO consent_records (person_id, consent_status, consent_note, recorded_by, recorded_at, withdrawn_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    person_id,
+                    consent_status,
+                    consent_note,
+                    recorded_by,
+                    ts,
+                    ts if consent_status == "WITHDRAWN" else None,
+                ),
+            )
+
+    def list_persons(self, only_active: bool = True, category: Optional[str] = None) -> pd.DataFrame:
+        sql = """
+            SELECT p.*,
+                   CASE WHEN fp.profile_id IS NOT NULL AND fp.consent_active = 1 THEN 1 ELSE 0 END AS has_biometric,
+                   fp.encryption_scheme,
+                   fp.model_name
+            FROM persons p
+            LEFT JOIN face_profiles fp ON fp.person_id = p.person_id
+            WHERE 1=1
+        """
+        params: list[Any] = []
+        if only_active:
+            sql += " AND p.active = 1"
+        if category and category != "ALL":
+            sql += " AND p.category = ?"
+            params.append(category)
+        sql += " ORDER BY p.person_id ASC"
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+    def list_active_face_profiles(self) -> pd.DataFrame:
+        with self._connect() as conn:
+            return pd.read_sql_query(
+                """
+                SELECT p.person_id, p.full_name, p.category, p.entry_status, p.photo_path,
+                       fp.embedding_enc, fp.embedding_dim, fp.model_name, fp.encryption_scheme
+                FROM persons p
+                INNER JOIN face_profiles fp ON fp.person_id = p.person_id
+                WHERE p.active = 1 AND fp.consent_active = 1
+                """,
+                conn,
+            )
+
+    def search_persons(self, query: str) -> pd.DataFrame:
+        q = f"%{query.strip()}%"
+        with self._connect() as conn:
+            return pd.read_sql_query(
+                """
+                SELECT p.*,
+                       CASE WHEN fp.profile_id IS NOT NULL AND fp.consent_active = 1 THEN 1 ELSE 0 END AS has_biometric
+                FROM persons p
+                LEFT JOIN face_profiles fp ON fp.person_id = p.person_id
+                WHERE p.active = 1 AND (p.person_id LIKE ? OR p.full_name LIKE ? OR p.category LIKE ?)
+                ORDER BY p.person_id ASC
+                """,
+                conn,
+                params=(q, q, q),
+            )
+
+    def get_person_full_profile(self, person_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT p.*,
+                       CASE WHEN fp.profile_id IS NOT NULL AND fp.consent_active = 1 THEN 1 ELSE 0 END AS has_biometric,
+                       fp.encryption_scheme, fp.model_name
+                FROM persons p
+                LEFT JOIN face_profiles fp ON fp.person_id = p.person_id
+                WHERE p.person_id = ?
+                """,
+                (person_id,),
+            ).fetchone()
+            if not row:
+                return None
+            profile = dict(row)
+            first_rec = conn.execute(
+                "SELECT MIN(ts_iso) AS first_seen, MAX(ts_iso) AS last_seen FROM recognition_logs WHERE person_id = ?",
+                (person_id,),
+            ).fetchone()
+            profile["first_detection"] = first_rec["first_seen"] if first_rec else None
+            profile["last_detection"] = first_rec["last_seen"] if first_rec else profile.get("last_seen")
+            profile["entry_exit_history"] = pd.read_sql_query(
+                "SELECT direction, gate_id, camera_id, confidence, ts_iso FROM entry_exit_logs WHERE person_id = ? ORDER BY event_id DESC LIMIT 40",
+                conn,
+                params=(person_id,),
+            )
+            profile["recognition_history"] = pd.read_sql_query(
+                "SELECT status, confidence, camera_id, track_id, ts_iso FROM recognition_logs WHERE person_id = ? ORDER BY log_id DESC LIMIT 40",
+                conn,
+                params=(person_id,),
+            )
+            profile["consent_history"] = pd.read_sql_query(
+                "SELECT consent_status, consent_note, recorded_by, recorded_at, withdrawn_at FROM consent_records WHERE person_id = ? ORDER BY consent_id DESC LIMIT 10",
+                conn,
+                params=(person_id,),
+            )
+            return profile
+
+    def revoke_consent_and_delete_biometrics(self, person_id: str, recorded_by: str = "ADMIN", delete_person: bool = True) -> Optional[str]:
+        """Withdraw consent, erase encrypted biometric embedding immediately, and optionally delete profile."""
+        ts = datetime.now(timezone.utc).isoformat()
+        photo_path: Optional[str] = None
+        with self._connect() as conn:
+            row = conn.execute("SELECT photo_path FROM persons WHERE person_id = ?", (person_id,)).fetchone()
+            if row and row["photo_path"]:
+                photo_path = str(row["photo_path"])
+            conn.execute("DELETE FROM face_profiles WHERE person_id = ?", (person_id,))
+            conn.execute(
+                """
+                INSERT INTO consent_records (person_id, consent_status, consent_note, recorded_by, recorded_at, withdrawn_at)
+                VALUES (?, 'WITHDRAWN', 'Consent withdrawn and biometric template permanently erased', ?, ?, ?)
+                """,
+                (person_id, recorded_by, ts, ts),
+            )
+            if delete_person:
+                conn.execute("DELETE FROM entry_exit_logs WHERE person_id = ?", (person_id,))
+                conn.execute("DELETE FROM visitor_tracking WHERE person_id = ?", (person_id,))
+                conn.execute("DELETE FROM recognition_logs WHERE person_id = ?", (person_id,))
+                conn.execute("DELETE FROM persons WHERE person_id = ?", (person_id,))
+            else:
+                conn.execute("UPDATE persons SET active = 0, photo_path = '', updated_at = ? WHERE person_id = ?", (ts, person_id))
+        return photo_path
+
+    def log_recognition_event(
+        self,
+        person_id: Optional[str],
+        recognized_name: str,
+        status: str,
+        confidence: float,
+        camera_id: str = "CAM-ID-01",
+        track_id: str = "",
+        is_demo: int = 0,
+        ts_iso: Optional[str] = None,
+    ) -> int:
+        now_dt = datetime.fromisoformat(ts_iso) if ts_iso else datetime.now(timezone.utc)
+        ts_s = now_dt.isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO recognition_logs
+                (person_id, recognized_name, status, confidence, camera_id, track_id, ts_iso, date_bucket, hour_bucket, is_demo)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    person_id,
+                    recognized_name,
+                    status,
+                    round(float(confidence), 3),
+                    camera_id,
+                    track_id,
+                    ts_s,
+                    now_dt.strftime("%Y-%m-%d"),
+                    int(now_dt.hour),
+                    int(is_demo),
+                ),
+            )
+            if person_id and status == "RECOGNIZED":
+                conn.execute(
+                    "UPDATE persons SET last_seen = ?, updated_at = ? WHERE person_id = ?",
+                    (ts_s, ts_s, person_id),
+                )
+            return int(cur.lastrowid or 0)
+
+    def upsert_visitor_track(
+        self,
+        person_id: Optional[str],
+        track_id: str,
+        camera_id: str = "CAM-ID-01",
+    ) -> bool:
+        """Track unique visitors with deduplication. Returns True ONLY if this is a new visitor record today."""
+        now_dt = datetime.now(timezone.utc)
+        ts_s = now_dt.isoformat()
+        date_b = now_dt.strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            if person_id:
+                existing = conn.execute(
+                    "SELECT visit_id FROM visitor_tracking WHERE person_id = ? AND date_bucket = ? AND status = 'ACTIVE' ORDER BY visit_id DESC LIMIT 1",
+                    (person_id, date_b),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT visit_id FROM visitor_tracking WHERE track_id = ? AND date_bucket = ? AND status = 'ACTIVE' ORDER BY visit_id DESC LIMIT 1",
+                    (track_id, date_b),
+                ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE visitor_tracking SET last_seen = ?, frame_hits = frame_hits + 1 WHERE visit_id = ?",
+                    (ts_s, int(existing["visit_id"])),
+                )
+                return False
+            conn.execute(
+                """
+                INSERT INTO visitor_tracking (person_id, track_id, camera_id, first_seen, last_seen, frame_hits, status, date_bucket)
+                VALUES (?, ?, ?, ?, ?, 1, 'ACTIVE', ?)
+                """,
+                (person_id, track_id, camera_id, ts_s, ts_s, date_b),
+            )
+            if person_id:
+                conn.execute(
+                    "UPDATE persons SET total_visits = total_visits + 1, last_seen = ?, updated_at = ? WHERE person_id = ?",
+                    (ts_s, ts_s, person_id),
+                )
+            return True
+
+    def log_entry_exit(
+        self,
+        person_id: str,
+        full_name: str,
+        direction: str,
+        gate_id: str = "LOC-G1",
+        camera_id: str = "CAM-ID-01",
+        confidence: float = 0.0,
+        ts_iso: Optional[str] = None,
+    ) -> int:
+        now_dt = datetime.fromisoformat(ts_iso) if ts_iso else datetime.now(timezone.utc)
+        ts_s = now_dt.isoformat()
+        d = direction.upper()
+        new_entry_status = "INSIDE" if d == "IN" else "OUTSIDE"
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO entry_exit_logs (person_id, full_name, direction, gate_id, camera_id, confidence, ts_iso, date_bucket)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (person_id, full_name, d, gate_id, camera_id, round(float(confidence), 3), ts_s, now_dt.strftime("%Y-%m-%d")),
+            )
+            conn.execute(
+                "UPDATE persons SET entry_status = ?, last_seen = ?, updated_at = ? WHERE person_id = ?",
+                (new_entry_status, ts_s, ts_s, person_id),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_recognition_logs(
+        self,
+        status: Optional[str] = None,
+        camera_id: Optional[str] = None,
+        limit: int = 120,
+    ) -> pd.DataFrame:
+        sql = "SELECT log_id, ts_iso, person_id, recognized_name, status, confidence, camera_id, track_id, is_demo FROM recognition_logs WHERE 1=1"
+        params: list[Any] = []
+        if status and status != "ALL":
+            sql += " AND status = ?"
+            params.append(status)
+        if camera_id and camera_id != "ALL":
+            sql += " AND camera_id = ?"
+            params.append(camera_id)
+        sql += " ORDER BY log_id DESC LIMIT ?"
+        params.append(int(limit))
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+    def get_recognition_analytics(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            tot_rec = conn.execute("SELECT COUNT(*) FROM recognition_logs WHERE status = 'RECOGNIZED'").fetchone()[0]
+            tot_unk = conn.execute("SELECT COUNT(*) FROM recognition_logs WHERE status = 'UNKNOWN'").fetchone()[0]
+            uniq_reg = conn.execute("SELECT COUNT(DISTINCT person_id) FROM recognition_logs WHERE status = 'RECOGNIZED' AND person_id IS NOT NULL").fetchone()[0]
+            uniq_vis = conn.execute("SELECT COUNT(*) FROM visitor_tracking").fetchone()[0]
+            inside_cnt = conn.execute("SELECT COUNT(*) FROM persons WHERE active = 1 AND entry_status = 'INSIDE'").fetchone()[0]
+            reg_total = conn.execute("SELECT COUNT(*) FROM persons WHERE active = 1").fetchone()[0]
+            top_df = pd.read_sql_query(
+                """
+                SELECT r.person_id, r.recognized_name AS full_name, COALESCE(p.category, 'Visitor') AS category,
+                       COUNT(*) AS detections, ROUND(AVG(r.confidence), 3) AS avg_conf
+                FROM recognition_logs r
+                LEFT JOIN persons p ON p.person_id = r.person_id
+                WHERE r.status = 'RECOGNIZED' AND r.person_id IS NOT NULL
+                GROUP BY r.person_id, r.recognized_name, p.category
+                ORDER BY detections DESC
+                LIMIT 10
+                """,
+                conn,
+            )
+            daily_df = pd.read_sql_query(
+                """
+                SELECT date_bucket,
+                       SUM(CASE WHEN status = 'RECOGNIZED' THEN 1 ELSE 0 END) AS recognized,
+                       SUM(CASE WHEN status = 'UNKNOWN' THEN 1 ELSE 0 END) AS unknown
+                FROM recognition_logs
+                GROUP BY date_bucket
+                ORDER BY date_bucket ASC
+                """,
+                conn,
+            )
+            cat_df = pd.read_sql_query(
+                "SELECT category, COUNT(*) AS count FROM persons WHERE active = 1 GROUP BY category ORDER BY count DESC",
+                conn,
+            )
+        return {
+            "total_recognized": int(tot_rec),
+            "unknown_detections": int(tot_unk),
+            "unique_recognized": int(uniq_reg),
+            "unique_visitors": int(uniq_vis),
+            "currently_inside": int(inside_cnt),
+            "registered_total": int(reg_total),
+            "top_participants": top_df,
+            "daily_stats": daily_df,
+            "categories": cat_df,
+        }
+
 
 
 

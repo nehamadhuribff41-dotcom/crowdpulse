@@ -35,6 +35,8 @@ from core.coordinators import CHANNELS, CoordinatorManager
 from core.database import CrowdDatabase
 from core.emergency_detector import EmergencyThresholds
 from core.face_engine import DEFAULT_COSINE_THRESHOLD, FaceRecognitionEngine
+from core.identity_manager import IdentityManager
+from core.identity_ui import render_identity_management_tab
 from core.people_counter import BidirectionalPeopleCounter, classify_density_level, encode_frames_h264
 from core.predictive_analytics import PredictiveCrowdAnalytics
 from core.report_generator import generate_incident_pdf, generate_session_pdf
@@ -87,8 +89,16 @@ def get_face_engine(_db: CrowdDatabase) -> FaceRecognitionEngine:
     return FaceRecognitionEngine(db=_db)
 
 
+@st.cache_resource
+def get_identity_manager(_db: CrowdDatabase) -> IdentityManager:
+    mgr = IdentityManager(db=_db, auto_download_models=True)
+    mgr.seed_fictional_identities_if_empty()
+    return mgr
+
+
 db = get_db()
 face_engine = get_face_engine(db)
+id_mgr = get_identity_manager(db)
 presets = get_venue_presets()
 
 
@@ -390,10 +400,11 @@ render_hero(
 # ---------------------------------------------------------------------------
 # Main Tabs
 # ---------------------------------------------------------------------------
-tab_live, tab_counter, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
+tab_live, tab_counter, tab_identity, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
         "📡 Live Command Center",
         "👥 Face & People Counter",
+        "🆔 Face Recognition & Identity Management",
         "📈 Predictive Risks & Alerts",
         "🧭 Smart Routing & Actions",
         "📱 Zone Coordinators",
@@ -1640,7 +1651,7 @@ with tab_counter:
 
     # Top 6 Admin KPI Cards
     pk1, pk2, pk3, pk4, pk5, pk6 = st.columns(6)
-    pk1.markdown(kpi_card("Crowd Now", f"{agg_crowd}", f"Base {agg_base} + IN − OUT", "#00E5FF"), unsafe_allow_html=True)
+    pk1.markdown(kpi_card("Crowd Now", f"{agg_crowd}", f"Base {agg_base}+IN−OUT", "#00E5FF"), unsafe_allow_html=True)
     pk2.markdown(kpi_card("Entries (IN)", f"{agg_in}", "Total entered", "#10B981"), unsafe_allow_html=True)
     pk3.markdown(kpi_card("Exits (OUT)", f"{agg_out}", "Total exited", "#F97316"), unsafe_allow_html=True)
     pk4.markdown(kpi_card("Density %", f"{agg_occ_pct:.0f}%", f"{agg_dens_lvl} · Cap {agg_max_cap}", agg_dens_col), unsafe_allow_html=True)
@@ -2059,5 +2070,11 @@ with tab_counter:
                 """,
                 unsafe_allow_html=True,
             )
+
+
+# =========================== TAB 8: FACE RECOGNITION & IDENTITY MANAGEMENT ===========================
+with tab_identity:
+    render_identity_management_tab(db, id_mgr, last_res)
+
 
 

@@ -516,4 +516,145 @@ def test_evacuation_assistant_and_pdf_reports(tmp_path: Path) -> None:
     assert exec_pdf.startswith(b"%PDF-") and len(exec_pdf) > 1500
 
 
+def test_identity_crypto_and_rbac_auth(tmp_path: Path, monkeypatch) -> None:
+    from cryptography.fernet import Fernet
+    from core.identity_auth import (
+        authenticate_role,
+        configure_role_password,
+        is_auth_configured,
+        permissions_for,
+    )
+    from core.identity_crypto import decrypt_embedding, encrypt_embedding
 
+    key = Fernet.generate_key().decode("utf-8")
+    monkeypatch.setenv("CROWDPULSE_BIOMETRIC_KEY", key)
+
+    vec = np.linspace(-0.5, 0.5, 128, dtype=np.float32)
+    token = encrypt_embedding(vec)
+    assert isinstance(token, str) and token.startswith("gAAAAA")
+    assert "0.5" not in token  # ciphertext, never plaintext floats
+    rec = decrypt_embedding(token)
+    assert rec.shape == (1, 128)
+    assert np.allclose(rec.flatten(), vec, atol=1e-5)
+
+    db = CrowdDatabase(db_path=tmp_path / "rbac.db")
+    cfg0 = is_auth_configured(db)
+    assert cfg0["ADMIN"] is False and cfg0["OPERATOR"] is False
+    ok, _ = configure_role_password(db, "ADMIN", "AdminPass!99")
+    assert ok is True
+    ok2, _ = configure_role_password(db, "OPERATOR", "OperPass!99")
+    assert ok2 is True
+    assert authenticate_role(db, "ADMIN", "AdminPass!99") is True
+    assert authenticate_role(db, "ADMIN", "wrong") is False
+    assert authenticate_role(db, "OPERATOR", "OperPass!99") is True
+    assert permissions_for("VIEWER")["view_contact_pii"] is False
+    assert permissions_for("OPERATOR")["view_profiles"] is True
+    assert permissions_for("OPERATOR")["manage_identities"] is False
+    assert permissions_for("ADMIN")["revoke_consent"] is True
+
+
+def test_identity_management_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    import cv2
+    from cryptography.fernet import Fernet
+    from config.settings import DEMO_FACES_DIR
+    from core.identity_manager import IdentityManager
+    from core.ui_helpers import plot_recognition_daily_stats, plot_recognition_top_participants
+
+    monkeypatch.setenv("CROWDPULSE_BIOMETRIC_KEY", Fernet.generate_key().decode("utf-8"))
+    db = CrowdDatabase(db_path=tmp_path / "identity.db")
+    db.seed_locations_and_traffic_if_empty()
+
+    mgr = IdentityManager(db=db, auto_download_models=False)
+    assert mgr.models_ready is True, "YuNet/SFace models must be present locally for full recognition test"
+
+    # 1. Seed 15 fictional synthetic individuals & verify encrypted templates in SQLite
+    seeded = mgr.seed_fictional_identities_if_empty()
+    assert seeded == 15
+    assert mgr.gallery_size == 15
+    assert len(db.list_persons(only_active=True)) == 15
+    profiles_df = db.list_active_face_profiles()
+    assert len(profiles_df) == 15
+    assert all(str(t).startswith("gAAAAA") for t in profiles_df["embedding_enc"])
+
+    # 2. Registered person recognition (CP-ID-001 -> green match)
+    p1_img = cv2.imread(str(DEMO_FACES_DIR / "CP-ID-001.jpg"))
+    res_p1 = mgr.recognize_frame(p1_img, camera_id="CAM-TEST-1", log_to_db=True)
+    assert res_p1.total_faces == 1
+    assert res_p1.registered_count == 1
+    assert res_p1.unknown_count == 0
+    assert res_p1.matches[0].person_id == "CP-ID-001"
+    assert res_p1.matches[0].is_registered is True
+
+    # 3. Duplicate visitor prevention (same person again today -> is_new_visitor False, visits unchanged)
+    visits_before = int(db.get_person_full_profile("CP-ID-001")["total_visits"])
+    res_p1_dup = mgr.recognize_frame(p1_img, camera_id="CAM-TEST-1", log_to_db=True)
+    visits_after = int(db.get_person_full_profile("CP-ID-001")["total_visits"])
+    assert res_p1_dup.matches[0].is_new_visitor is False
+    assert visits_after == visits_before
+
+    # 4. Unknown person detection (unknown_test.jpg -> Unknown, yellow)
+    unk_img = cv2.imread(str(DEMO_FACES_DIR / "unknown_test.jpg"))
+    res_unk = mgr.recognize_frame(unk_img, camera_id="CAM-TEST-1", log_to_db=True)
+    assert res_unk.total_faces == 1
+    assert res_unk.unknown_count == 1
+    assert res_unk.matches[0].is_registered is False
+    assert res_unk.matches[0].full_name == "Unknown"
+
+    # 5. Multiple faces in one frame (group_test_frame.jpg -> 4 faces: 3 registered + 1 unknown)
+    grp_img = cv2.imread(str(DEMO_FACES_DIR / "group_test_frame.jpg"))
+    res_grp = mgr.recognize_frame(grp_img, camera_id="CAM-TEST-GRP", log_to_db=True, record_entry_exit=True, gate_direction="IN", gate_id="LOC-G1")
+    assert res_grp.total_faces == 4
+    assert res_grp.registered_count == 3
+    assert res_grp.unknown_count == 1
+    matched_ids = {m.person_id for m in res_grp.matches if m.is_registered}
+    assert matched_ids == {"CP-ID-001", "CP-ID-003", "CP-ID-005"}
+
+    # 6. New person registration using unknown_test.jpg + explicit consent gate
+    rej = mgr.register_person("CP-ID-099", "No Consent", unk_img, consent_confirmed=False)
+    assert rej["ok"] is False
+    reg = mgr.register_person(
+        "CP-ID-099",
+        "Test Enrollee",
+        unk_img,
+        category="Visitor",
+        age=30,
+        contact_info="enrollee@demo.invalid",
+        consent_confirmed=True,
+        recorded_by="ADMIN",
+        is_demo=1,
+        save_photo_path=tmp_path / "CP-ID-099.jpg",
+    )
+    assert reg["ok"] is True
+    assert mgr.gallery_size == 16
+
+    # 7. Individual profile retrieval by ID/Name and Face Image
+    assert not db.search_persons("Test Enrollee").empty
+    face_q = mgr.search_by_face_image(unk_img, top_k=3)
+    assert face_q["ok"] is True and face_q["matches"][0]["person_id"] == "CP-ID-099"
+    assert face_q["matches"][0]["matched"] is True
+    full_prof = db.get_person_full_profile("CP-ID-001")
+    assert full_prof is not None and not full_prof["entry_exit_history"].empty
+    assert not full_prof["recognition_history"].empty
+
+    # 8. Recognition history storage, analytics & Plotly charts
+    logs_df = db.get_recognition_logs(status="ALL", limit=50)
+    assert not logs_df.empty
+    analytics = db.get_recognition_analytics()
+    assert analytics["registered_total"] == 16
+    assert analytics["total_recognized"] > 0 and analytics["unknown_detections"] > 0
+    assert len(plot_recognition_top_participants(analytics["top_participants"]).data) == 1
+    assert len(plot_recognition_daily_stats(analytics["daily_stats"]).data) == 2
+
+    # 9. Consent withdrawal & biometric deletion -> face must no longer match!
+    mgr.revoke_consent_and_delete("CP-ID-099", recorded_by="ADMIN", delete_person=True)
+    assert mgr.gallery_size == 15
+    res_after_del = mgr.recognize_frame(unk_img, camera_id="CAM-TEST-DEL", log_to_db=False)
+    assert res_after_del.unknown_count == 1
+    assert res_after_del.registered_count == 0
+    with db._connect() as conn:
+        c_row = conn.execute(
+            "SELECT consent_status FROM consent_records WHERE person_id = 'CP-ID-099' ORDER BY consent_id DESC LIMIT 1"
+        ).fetchone()
+        assert c_row is not None and c_row["consent_status"] == "WITHDRAWN"
+        fp_cnt = conn.execute("SELECT COUNT(*) FROM face_profiles WHERE person_id = 'CP-ID-099'").fetchone()[0]
+        assert fp_cnt == 0
