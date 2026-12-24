@@ -843,6 +843,8 @@ def test_ai_emergency_assistant_camera_health_and_api(tmp_path: Path) -> None:
         )
         assert "SIMULATED / DEMO MODE" in rep.answer_markdown
         assert must_contain.lower() in rep.answer_markdown.lower(), f"Failed on query: {q} -> {rep.answer_markdown}"
+        if "evacuation strategy" in q.lower():
+            assert "****" not in rep.answer_markdown and "Exit **N/A**" not in rep.answer_markdown
 
     # Unified incident timeline & REST JSON API snapshot
     uni_df = db.get_unified_incident_records()

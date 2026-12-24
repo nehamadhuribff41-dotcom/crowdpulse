@@ -230,10 +230,11 @@ class AIEmergencyAssistant:
             sources.extend(["routing_evac_plan", "zone_reports"])
             focus = highest_risk_z or highest_z
             if evac_plan:
-                top_plan = evac_plan[:3]
+                top_plan = sorted(evac_plan, key=lambda r: -float(r.get("risk_score", 0.0)))[:3]
                 plan_lines = "\n".join(
-                    f"- **{p.get('Zone', '')}**: Exit `{p.get('Recommended Exit', 'N/A')}` via `{p.get('Safe Route', 'N/A')}` "
-                    f"(Est. ~{p.get('Est. Time (s)', '?')}s, Status: **{p.get('Status', '')}**)"
+                    f"- **{p.get('zone_name', p.get('zone_id', ''))} ({p.get('zone_id', '')})**: "
+                    f"Exit **{p.get('primary_exit', 'N/A')}** via `{p.get('primary_route', '-')}` "
+                    f"(Est. ~{p.get('est_evac_sec', '?') if p.get('est_evac_sec') is not None else '—'}s, Status: **{p.get('status', 'SAFE')}**)"
                     for p in top_plan
                 )
             else:
