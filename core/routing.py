@@ -202,22 +202,37 @@ class SmartCrowdRouter:
         time_ratio = max(1.0, walk_sec / max(1.0, shortest_sec_ref))
         speed_score = round(max(0.0, min(100.0, 100.0 / (0.5 * dist_ratio + 0.5 * time_ratio))), 1)
 
-        # Small bonus for wide emergency corridors
+        # Small bonus for wide emergency corridors, strong penalty if destination exit itself is packed/full
         corridor_bonus = 3.0 if has_emergency_lane else 0.0
         corridor_pen = 5.0 if min_width < 3.5 else 0.0
+        hazards: list[str] = []
+        ex = path[-1]
+        ex_rep = zone_reports.get(ex)
+        exit_load_pen = 0.0
+        if ex_rep is not None:
+            ex_z = self.zones.get(ex)
+            ex_occ = (ex_rep.count / max(1, ex_z.safe_capacity)) * 100.0 if ex_z else 0.0
+            if ex_rep.density_ppm2 >= 2.6 or ex_rep.risk_score >= 78 or ex_occ >= 100:
+                exit_load_pen = 22.0
+                hazards.insert(0, f"Exit {self.zones[ex].name} is FULL / AVOID")
+            elif ex_rep.density_ppm2 >= 1.6 or ex_rep.risk_score >= 55 or ex_occ >= 72:
+                exit_load_pen = 8.0
         combined_score = round(
             max(
                 0.0,
                 min(
                     100.0,
-                    safety_weight * safety_score + (1.0 - safety_weight) * speed_score + corridor_bonus - corridor_pen,
+                    safety_weight * safety_score
+                    + (1.0 - safety_weight) * speed_score
+                    + corridor_bonus
+                    - corridor_pen
+                    - exit_load_pen,
                 ),
             ),
             1,
         )
 
         # Collect plain-English hazard notes & reasons
-        hazards: list[str] = []
         avoided_tags: list[str] = []
         for z in eval_nodes:
             rep = zone_reports.get(z)
@@ -241,8 +256,6 @@ class SmartCrowdRouter:
         if all_hot:
             avoided_tags.append(f"avoids {', '.join(all_hot[:2])}")
 
-        ex = path[-1]
-        ex_rep = zone_reports.get(ex)
         plain_status, badge_color = _plain_route_status(safety_score)
         if not hazards:
             why = f"Open path, {_format_walk_time(walk_sec)}"

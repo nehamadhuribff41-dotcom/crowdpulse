@@ -616,7 +616,12 @@ def plot_venue_routing_graph(
         xs.append(x)
         ys.append(y)
         colors.append(col)
-        texts.append(f"<b>{z.zone_id}</b><br>{'EXIT' if z.is_exit and z.zone_id not in closed else lvl[:4]}")
+        short_lbl = (
+            "CLSD" if z.zone_id in closed
+            else ("EXIT" if z.is_exit
+                  else ("CRIT" if lvl == "CRITICAL" else ("WARN" if lvl == "WARNING" else ("BUSY" if lvl == "WATCH" else "SAFE"))))
+        )
+        texts.append(f"<b>{z.zone_id}</b><br>{short_lbl}")
         hovers.append(f"{z.zone_id}: {z.name}<br>Type: {tag}<br>Status: {lvl}<br>Risk: {risk:.0f}/100<br>People: {rep.count if rep else 0}")
 
     fig.add_trace(
