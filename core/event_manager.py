@@ -360,90 +360,121 @@ def render_coordinator_login_panel(
             label_visibility="collapsed",
             key=f"auth_pw_mode_{_gen}",
         )
-        pc1, pc2 = st.columns([1.2, 1.0])
-        with pc1:
-            pw_email = st.text_input(
-                "Email Address",
-                placeholder="e.g. coordinator@event.org",
-                key=f"auth_pw_email_{pw_mode}_{_gen}",
-            )
-            if pw_mode == "Create Account":
-                pw_name = st.text_input(
-                    "Your Full Name",
-                    placeholder="e.g. Neha Sharma",
-                    key=f"auth_pw_name_{_gen}",
-                )
-                pw_ntfy = st.text_input(
-                    "ntfy Topic (optional, for phone alerts)",
-                    placeholder="e.g. crowdpulse-neha",
-                    key=f"auth_pw_ntfy_{_gen}",
-                )
-            else:
-                pw_name = ""
-                pw_ntfy = ""
-        with pc2:
-            pw_pass = st.text_input(
-                "Password",
-                type="password",
-                placeholder="Minimum 6 characters",
-                key=f"auth_pw_pass_{pw_mode}_{_gen}",
-            )
-            if pw_mode == "Create Account":
-                pw_confirm = st.text_input(
-                    "Confirm Password",
-                    type="password",
-                    placeholder="Re-enter password",
-                    key=f"auth_pw_confirm_{_gen}",
-                )
-                if st.button("🚀 Create Account", type="primary", width="stretch", key=f"auth_pw_signup_btn_{_gen}"):
-                    if pw_pass != pw_confirm:
-                        st.error("Passwords do not match.")
+        if pw_mode == "Create Account":
+            with st.form(key=f"auth_pw_signup_form_{_gen}"):
+                pc1, pc2 = st.columns([1.2, 1.0])
+                with pc1:
+                    pw_email = st.text_input(
+                        "Email Address",
+                        placeholder="e.g. coordinator@event.org",
+                        key=f"auth_pw_email_signup_{_gen}",
+                    )
+                    pw_name = st.text_input(
+                        "Your Full Name",
+                        placeholder="e.g. Neha Sharma",
+                        key=f"auth_pw_name_{_gen}",
+                    )
+                    pw_ntfy = st.text_input(
+                        "ntfy Topic (optional, for phone alerts)",
+                        placeholder="e.g. crowdpulse-neha",
+                        key=f"auth_pw_ntfy_{_gen}",
+                    )
+                with pc2:
+                    pw_pass = st.text_input(
+                        "Password",
+                        type="password",
+                        placeholder="Minimum 6 characters",
+                        key=f"auth_pw_pass_signup_{_gen}",
+                    )
+                    pw_confirm = st.text_input(
+                        "Confirm Password",
+                        type="password",
+                        placeholder="Re-enter password",
+                        key=f"auth_pw_confirm_{_gen}",
+                    )
+                    signup_submitted = st.form_submit_button(
+                        "🚀 Create Account",
+                        type="primary",
+                        width="stretch",
+                    )
+            if signup_submitted:
+                if pw_pass != pw_confirm:
+                    st.error("Passwords do not match.")
+                else:
+                    rr = auth.register_with_password(
+                        email=pw_email,
+                        password=pw_pass,
+                        display_name=pw_name,
+                        ntfy_topic=pw_ntfy,
+                    )
+                    if not rr["ok"]:
+                        st.error(rr["error"])
                     else:
-                        rr = auth.register_with_password(
-                            email=pw_email,
-                            password=pw_pass,
-                            display_name=pw_name,
-                            ntfy_topic=pw_ntfy,
-                        )
-                        if not rr["ok"]:
-                            st.error(rr["error"])
-                        else:
-                            st.session_state["coord_auth"] = rr["account"]
-                            st.session_state["show_login"] = False
-                            st.session_state["auth_form_gen"] = _gen + 1
-                            if rr.get("joined_event_id"):
-                                st.session_state["active_event_id"] = rr["joined_event_id"]
-                            st.query_params.pop("invite", None)
-                            st.query_params.pop("view", None)
-                            st.success(f"Account created! Welcome, **{rr['account']['display_name']}**.")
-                            st.rerun()
-                            return True
-            else:
-                if st.button("🔓 Sign In", type="primary", width="stretch", key=f"auth_pw_login_btn_{_gen}"):
-                    lr = auth.login_with_password(email=pw_email, password=pw_pass)
-                    if not lr["ok"]:
-                        st.error(lr["error"])
-                    else:
-                        st.session_state["coord_auth"] = lr["account"]
+                        st.session_state["coord_auth"] = rr["account"]
                         st.session_state["show_login"] = False
                         st.session_state["auth_form_gen"] = _gen + 1
-                        if lr.get("joined_event_id"):
-                            st.session_state["active_event_id"] = lr["joined_event_id"]
+                        if rr.get("joined_event_id"):
+                            st.session_state["active_event_id"] = rr["joined_event_id"]
                         st.query_params.pop("invite", None)
                         st.query_params.pop("view", None)
-                        st.success(f"Welcome back, **{lr['account']['display_name']}**!")
+                        st.success(f"Account created! Welcome, **{rr['account']['display_name']}**.")
                         st.rerun()
                         return True
-                st.caption("Passwords are securely hashed with salted **PBKDF2-SHA256**. Note: on temporary Cloud Run SQLite storage, accounts reset when the server restarts or redeploys.")
+        else:
+            with st.form(key=f"auth_pw_login_form_{_gen}"):
+                pc1, pc2 = st.columns([1.2, 1.0])
+                with pc1:
+                    pw_email = st.text_input(
+                        "Email Address",
+                        placeholder="e.g. coordinator@event.org",
+                        key=f"auth_pw_email_login_{_gen}",
+                    )
+                with pc2:
+                    pw_pass = st.text_input(
+                        "Password",
+                        type="password",
+                        placeholder="Minimum 6 characters",
+                        key=f"auth_pw_pass_login_{_gen}",
+                    )
+                    login_submitted = st.form_submit_button(
+                        "🔓 Sign In",
+                        type="primary",
+                        width="stretch",
+                    )
+            st.caption("Passwords are securely hashed with salted **PBKDF2-SHA256**. Note: on temporary Cloud Run SQLite storage, accounts reset when the server restarts or redeploys.")
+            if login_submitted:
+                lr = auth.login_with_password(email=pw_email, password=pw_pass)
+                if not lr["ok"]:
+                    st.error(lr["error"])
+                else:
+                    st.session_state["coord_auth"] = lr["account"]
+                    st.session_state["show_login"] = False
+                    st.session_state["auth_form_gen"] = _gen + 1
+                    if lr.get("joined_event_id"):
+                        st.session_state["active_event_id"] = lr["joined_event_id"]
+                    st.query_params.pop("invite", None)
+                    st.query_params.pop("view", None)
+                    st.success(f"Welcome back, **{lr['account']['display_name']}**!")
+                    st.rerun()
+                    return True
 
     # ================= TAB 2: JOIN WITH INVITE CODE / LINK =================
     with tab_join:
-        inv_code_in = st.text_input(
-            "Event Invite Code",
-            value=prefill_invite.strip().upper(),
-            placeholder="CP-XXXXXX",
-            key="auth_join_code",
-        ).strip().upper()
+        with st.form(key=f"auth_join_form_{_gen}"):
+            inv_code_in = st.text_input(
+                "Event Invite Code",
+                value=prefill_invite.strip().upper(),
+                placeholder="CP-XXXXXX",
+                key=f"auth_join_code_{_gen}",
+            ).strip().upper()
+            jc1, jc2 = st.columns(2)
+            j_ident = jc1.text_input("Your Email Address", placeholder="arjun@event.org", key=f"auth_join_ident_{_gen}")
+            j_name = jc2.text_input("Your Full Name", placeholder="e.g. Arjun Rao", key=f"auth_join_name_{_gen}")
+            jp1, jp2 = st.columns(2)
+            j_pw = jp1.text_input("Create Password (or enter existing)", type="password", key=f"auth_join_pw_{_gen}")
+            j_ntfy_pw = jp2.text_input("Your ntfy Topic (optional, for phone alerts)", placeholder="e.g. crowdpulse-arjun", key=f"auth_join_ntfy_pw_{_gen}")
+            join_submitted = st.form_submit_button("🚀 Join Event & Sign In", type="primary", width="stretch")
+
         if inv_code_in:
             chk = auth.validate_invite_code(inv_code_in)
             if chk["ok"]:
@@ -453,14 +484,7 @@ def render_coordinator_login_panel(
             else:
                 st.error(chk["error"])
 
-        jc1, jc2 = st.columns(2)
-        j_ident = jc1.text_input("Your Email Address", placeholder="arjun@event.org", key="auth_join_ident")
-        j_name = jc2.text_input("Your Full Name", placeholder="e.g. Arjun Rao", key="auth_join_name")
-        jp1, jp2 = st.columns(2)
-        j_pw = jp1.text_input("Create Password (or enter existing)", type="password", key="auth_join_pw")
-        j_ntfy_pw = jp2.text_input("Your ntfy Topic (optional, for phone alerts)", placeholder="e.g. crowdpulse-arjun", key="auth_join_ntfy_pw")
-
-        if st.button("🚀 Join Event & Sign In", type="primary", width="stretch", key="auth_join_pw_btn"):
+        if join_submitted:
             chk = auth.validate_invite_code(inv_code_in)
             if not chk["ok"]:
                 st.error(chk["error"])
@@ -481,6 +505,7 @@ def render_coordinator_login_panel(
                 else:
                     st.session_state["coord_auth"] = vr["account"]
                     st.session_state["show_login"] = False
+                    st.session_state["auth_form_gen"] = _gen + 1
                     if vr.get("joined_event_id"):
                         st.session_state["active_event_id"] = vr["joined_event_id"]
                     st.query_params.pop("invite", None)

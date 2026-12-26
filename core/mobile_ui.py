@@ -353,13 +353,6 @@ def render_mobile_field_tab(
             else:
                 st.caption("📍 Tap **Detect My Location (GPS)** for auto zone & exit guidance — or skip to check crowd risk right away.")
 
-        # Home page live crowd feed (real Google Drive footage with AI boxes, angle & free-space heatmap)
-        _drive_live_mp4 = SAMPLES_DIR / "drive_live_feed.mp4"
-        if standalone_citizen and _drive_live_mp4.exists():
-            with st.expander("📡 Live Crowd Feed (Google Drive CCTV Reel — AI Active)", expanded=True):
-                st.video(str(_drive_live_mp4), format="video/mp4", autoplay=True, muted=True, loop=True)
-                st.caption("Real crowd footage from your Google Drive dataset (*Street Parade · Concert · Auditorium · Indoor Market*) with live human detection, camera-angle estimation, free-space heatmap & Stampede Risk %.")
-
         # Clean capture interface
         cap_mode = st.radio(
             "Camera / Upload",
