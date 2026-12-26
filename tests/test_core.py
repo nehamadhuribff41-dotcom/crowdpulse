@@ -977,3 +977,49 @@ def test_camera_angle_and_perspective_free_space() -> None:
     walk_occ, walk_free, raw_occ, raw_free = compute_perspective_free_area(eye_boxes, 640, 480, ang_eye)
     assert abs((walk_occ + walk_free) - 100.0) <= 0.2
     assert abs((raw_occ + raw_free) - 100.0) <= 0.2
+
+
+def test_ai_chat_simulation_video_player() -> None:
+    from core.emergency_assistant import AIEmergencyAssistant, parse_simulation_request
+    from core.sim_video import build_heatmap_player_html, generate_heatmap_simulation_video
+
+    # 1. Natural language simulation request parser
+    req1 = parse_simulation_request("Run a panic evacuation heatmap video with 200 people and Z3 blocked", available_zones={"Z1", "Z2", "Z3", "Z4", "Z5", "Z6"})
+    assert req1 is not None
+    assert req1["scenario"] == "stadium_evac"
+    assert req1["panic_mode"] is True
+    assert req1["n_agents"] == 200
+    assert "Z3" in req1["closed_zones"]
+
+    req2 = parse_simulation_request("simulate counter-flow clash", available_zones={"Z1", "Z2", "Z3"})
+    assert req2 is not None and req2["scenario"] == "counterflow_clash"
+    assert parse_simulation_request("how many people are inside?") is None
+
+    # 2. Assistant triggers sim_video_request cleanly & handles greetings
+    asst = AIEmergencyAssistant()
+    r_hi = asst.answer("hi", {}, data_mode="DEMO_MODE")
+    assert "CrowdPulse AI" in r_hi.answer_markdown
+    r_sim = asst.answer("run festival surge heatmap video with 120 people", {}, data_mode="DEMO_MODE")
+    assert r_sim.sim_video_request is not None and r_sim.sim_video_request["n_agents"] == 120
+
+    # 3. End-to-end heatmap simulation video + self-contained HTML5 player
+    venue = get_venue_presets()["festival_plaza"]
+    sres = generate_heatmap_simulation_video(
+        venue=venue,
+        scenario="festival_surge",
+        n_agents=100,
+        panic_mode=False,
+        closed_zones={"Z3"},
+        sim_steps=16,
+        frame_stride=2,
+        fps=6.0,
+        width=480,
+        height=270,
+    )
+    assert sres.frames_count >= 6
+    assert len(sres.jpeg_frames_b64) == sres.frames_count
+    assert (sres.mp4_bytes is not None and len(sres.mp4_bytes) > 5000) or (sres.webp_bytes is not None and len(sres.webp_bytes) > 5000)
+    assert sres.best_exit_name and "Z3" not in sres.best_exit_path
+    html = build_heatmap_player_html(sres, player_id="test_p1")
+    assert "data:image/jpeg;base64," in html and "Pause" in html and "test_p1_scrub" in html
+

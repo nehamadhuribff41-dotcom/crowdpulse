@@ -14,16 +14,56 @@ from core.service_api import build_status_payload, serialize_status_json
 from core.ui_helpers import kpi_card
 
 
-_PRESET_QUESTIONS = [
-    "Which zone has the highest crowd density?",
-    "How many people are currently inside?",
-    "Which exit has the lowest congestion?",
-    "Is any area approaching its capacity?",
-    "What are the predicted crowd conditions in 15 minutes?",
-    "What are the predicted crowd conditions in 60 minutes?",
-    "Are there any active emergency incidents?",
-    "What evacuation strategy is recommended?",
+from core.sim_video import SimVideoResult, build_heatmap_player_html, generate_heatmap_simulation_video
+import streamlit.components.v1 as components
+
+
+_SIM_CHIPS = [
+    ("🔥 Surge Heatmap", "Run a festival surge heatmap simulation video with 180 people"),
+    ("🚪 Evacuation Heatmap", "Run an evacuation heatmap simulation video"),
+    ("⚔️ Counter-Flow", "Simulate counter-flow clash heatmap video"),
+    ("🛑 Blocked Exit (Z3)", "Simulate evacuation heatmap video with Z3 blocked"),
 ]
+
+_ASK_CHIPS = [
+    ("📍 Most Crowded", "Which zone has the highest crowd density?"),
+    ("🧭 Safest Exit", "Which exit has the lowest congestion?"),
+    ("📈 Next 15 Min", "What are the predicted crowd conditions in 15 minutes?"),
+    ("🚨 Alerts & Cams", "Are there any active emergency incidents?"),
+]
+
+
+def _render_sim_player(sim_res: SimVideoResult, msg_idx: int) -> None:
+    """Render an interactive heatmap simulation video player + download button right inside a chat bubble."""
+    player_html = build_heatmap_player_html(sim_res, player_id=f"asst_sim_{msg_idx}")
+    # Prefer st.iframe when available (zero deprecation warning), else components.html
+    if hasattr(st, "iframe"):
+        st.iframe(player_html, height=445)
+    else:
+        components.html(player_html, height=445)
+
+    dl_c1, dl_c2 = st.columns([1.4, 2.0])
+    if sim_res.mp4_bytes:
+        dl_c1.download_button(
+            "⬇️ Download Video (.mp4)",
+            data=sim_res.mp4_bytes,
+            file_name=f"crowdpulse_{sim_res.scenario}_heatmap.mp4",
+            mime="video/mp4",
+            key=f"asst_dl_mp4_{msg_idx}",
+            width="stretch",
+        )
+    elif sim_res.webp_bytes:
+        dl_c1.download_button(
+            "⬇️ Download Animation (.webp)",
+            data=sim_res.webp_bytes,
+            file_name=f"crowdpulse_{sim_res.scenario}_heatmap.webp",
+            mime="image/webp",
+            key=f"asst_dl_webp_{msg_idx}",
+            width="stretch",
+        )
+    dl_c2.caption(
+        f"🎥 {sim_res.frames_count} frames · {sim_res.duration_sec}s · Peak {sim_res.peak_zone_id} ({sim_res.peak_risk:.0f}/100)"
+    )
 
 
 def _render_assistant(
@@ -34,11 +74,14 @@ def _render_assistant(
     data_mode: str,
     closed_zones: set[str],
 ) -> None:
-    st.markdown("#### AI Emergency Assistant")
-    st.caption(
-        "Answers operational questions strictly from live CrowdPulse telemetry, SQLite logs, and forecasts. "
-        "Every reply explicitly tags its data source as **[LIVE DATA]**, **[SIMULATED / DEMO MODE]**, or **[OFFLINE]**."
+    hdr_l, hdr_r = st.columns([3.4, 0.9])
+    hdr_l.markdown("#### 💬 AI Safety Chat & Heatmap Simulator")
+    hdr_l.caption(
+        "Chat naturally about live crowd risk, best exits, and forecasts — or ask me to **run a heatmap simulation video** (e.g., *\"simulate panic with 200 people and Z3 blocked\"*)."
     )
+    if hdr_r.button("🗑️ Clear Chat", width="stretch", key="asst_clear_chat"):
+        st.session_state["asst_chat_msgs"] = []
+        st.rerun()
 
     locs_df = db.list_locations()
     em_df = db.get_emergency_incidents(status="ACTIVE", limit=30)
@@ -51,53 +94,31 @@ def _render_assistant(
     s_score, s_lbl, s_col = compute_safety_score(overall_risk)
 
     k1, k2, k3 = st.columns(3)
-    k1.markdown(kpi_card("Safety Score", f"{s_score:.0f}/100", f"{s_lbl} (risk {overall_risk:.0f})", s_col), unsafe_allow_html=True)
-    k2.markdown(kpi_card("Active Emergencies", f"{len(em_df)}", "Emergency detector", "#EF4444" if not em_df.empty else "#10B981"), unsafe_allow_html=True)
+    k1.markdown(kpi_card("Safety Score", f"{s_score:.0f}/100", f"{s_lbl}", s_col), unsafe_allow_html=True)
+    k2.markdown(kpi_card("Active Alerts", f"{len(em_df)}", "Emergency incidents", "#EF4444" if not em_df.empty else "#10B981"), unsafe_allow_html=True)
     off_cams = int((cam_df["status"] == "OFFLINE").sum()) if not cam_df.empty else 0
-    k3.markdown(kpi_card("Offline Cameras", f"{off_cams}", "Unresolved disconnect alerts", "#EF4444" if off_cams > 0 else "#10B981"), unsafe_allow_html=True)
+    k3.markdown(kpi_card("Offline Cameras", f"{off_cams}", "Need check", "#EF4444" if off_cams > 0 else "#10B981"), unsafe_allow_html=True)
 
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+
+    # One-tap quick action chips (Heatmap Simulation Videos + Live Q&A)
+    pending_prompt: str | None = None
+    st.caption("**Quick Heatmap Simulation Videos:**")
+    sc_cols = st.columns(len(_SIM_CHIPS))
+    for i, (lbl, prompt) in enumerate(_SIM_CHIPS):
+        if sc_cols[i].button(lbl, key=f"asst_sim_chip_{i}", width="stretch", type="primary" if i == 0 else "secondary"):
+            pending_prompt = prompt
+
+    st.caption("**Quick Questions:**")
+    aq_cols = st.columns(len(_ASK_CHIPS))
+    for i, (lbl, prompt) in enumerate(_ASK_CHIPS):
+        if aq_cols[i].button(lbl, key=f"asst_ask_chip_{i}", width="stretch"):
+            pending_prompt = prompt
+
+    # Initialize chat history with a friendly welcome + live summary
     assistant = AIEmergencyAssistant()
-
-    # Quick-select preset question buttons
-    qc1, qc2 = st.columns(2)
-    selected_prompt: str | None = None
-    for i, pq in enumerate(_PRESET_QUESTIONS):
-        target_col = qc1 if i % 2 == 0 else qc2
-        if target_col.button(f"💬 {pq}", key=f"asst_pq_{i}", width="stretch"):
-            selected_prompt = pq
-
-    custom_q = st.text_input(
-        "Ask a question about live crowd conditions, exits, forecasts, or incidents:",
-        placeholder="e.g., What are the predicted crowd conditions in 30 minutes?",
-        key="asst_custom_q",
-    )
-    ask_btn = st.button("Ask AI Assistant", type="primary", disabled=not custom_q.strip(), key="asst_ask_btn")
-    if ask_btn and custom_q.strip():
-        selected_prompt = custom_q.strip()
-
-    if "asst_history" not in st.session_state:
-        st.session_state["asst_history"] = []
-
-    if selected_prompt:
-        reply = assistant.answer(
-            question=selected_prompt,
-            zone_reports=last_res.zone_reports,
-            pred_report=pred_report,
-            exit_statuses=exit_statuses,
-            evac_plan=evac_plan,
-            locations_df=locs_df,
-            active_incidents_df=em_df,
-            camera_health_df=cam_df,
-            overall_risk=overall_risk,
-            data_mode=data_mode,
-            closed_zones=closed_zones,
-        )
-        st.session_state["asst_history"].insert(0, reply)
-        st.session_state["asst_history"] = st.session_state["asst_history"][:6]
-
-    if not st.session_state["asst_history"]:
-        default_reply = assistant.answer(
+    if "asst_chat_msgs" not in st.session_state or not st.session_state["asst_chat_msgs"]:
+        intro = assistant.answer(
             question="Give me a live operational summary",
             zone_reports=last_res.zone_reports,
             pred_report=pred_report,
@@ -110,15 +131,97 @@ def _render_assistant(
             data_mode=data_mode,
             closed_zones=closed_zones,
         )
-        st.session_state["asst_history"].append(default_reply)
+        st.session_state["asst_chat_msgs"] = [
+            {
+                "role": "assistant",
+                "content": intro.answer_markdown,
+                "sources": intro.sources_used,
+                "provenance": intro.data_provenance,
+                "sim_video": None,
+            }
+        ]
 
-    st.markdown("---")
-    for rep in st.session_state["asst_history"]:
-        accent = "#EF4444" if rep.severity == "CRITICAL" else ("#F97316" if rep.severity == "WARNING" else "#00E5FF")
-        with st.container(border=True):
-            st.markdown(f"<span style='font-size:0.78rem;color:{accent};font-weight:700;'>Q: {rep.question}</span>", unsafe_allow_html=True)
-            st.markdown(rep.answer_markdown)
-            st.caption(f"Sources: `{', '.join(rep.sources_used)}` • Provenance: `{rep.data_provenance}`")
+    # Chatbox input bar (works both with Enter and Send icon)
+    typed_prompt = st.chat_input(
+        "Ask CrowdPulse AI or type 'run surge heatmap video with 200 people'...",
+        key="asst_chat_input",
+    )
+    user_prompt = typed_prompt.strip() if (typed_prompt and typed_prompt.strip()) else pending_prompt
+
+    # Render conversation history in a clean scrollable chat window
+    chat_box = st.container(height=540, border=True)
+    with chat_box:
+        for idx, msg in enumerate(st.session_state["asst_chat_msgs"]):
+            avatar = "🧑‍💼" if msg["role"] == "user" else "🤖"
+            with st.chat_message(msg["role"], avatar=avatar):
+                st.markdown(msg["content"])
+                if msg.get("sim_video") is not None:
+                    _render_sim_player(msg["sim_video"], msg_idx=idx)
+                if msg["role"] == "assistant" and msg.get("provenance"):
+                    st.caption(f"Source: `{', '.join(msg.get('sources', []))}` • `{msg['provenance']}`")
+
+        # Handle new user turn immediately inside the chat window
+        if user_prompt:
+            st.session_state["asst_chat_msgs"].append({"role": "user", "content": user_prompt})
+            with st.chat_message("user", avatar="🧑‍💼"):
+                st.markdown(user_prompt)
+
+            with st.chat_message("assistant", avatar="🤖"):
+                reply = assistant.answer(
+                    question=user_prompt,
+                    zone_reports=last_res.zone_reports,
+                    pred_report=pred_report,
+                    exit_statuses=exit_statuses,
+                    evac_plan=evac_plan,
+                    locations_df=locs_df,
+                    active_incidents_df=em_df,
+                    camera_health_df=cam_df,
+                    overall_risk=overall_risk,
+                    data_mode=data_mode,
+                    closed_zones=closed_zones,
+                )
+                sim_res_obj: SimVideoResult | None = None
+                if reply.sim_video_request is not None:
+                    sreq = reply.sim_video_request
+                    with st.spinner("Generating live heatmap simulation video..."):
+                        sim_res_obj = generate_heatmap_simulation_video(
+                            venue=venue,
+                            scenario=str(sreq["scenario"]),
+                            n_agents=int(sreq["n_agents"]),
+                            panic_mode=bool(sreq["panic_mode"]),
+                            closed_zones=set(sreq.get("closed_zones", [])),
+                            sim_steps=50,
+                            frame_stride=2,
+                            fps=7.0,
+                            width=680,
+                            height=384,
+                        )
+                    final_md = sim_res_obj.summary_markdown
+                    st.markdown(final_md)
+                    _render_sim_player(sim_res_obj, msg_idx=len(st.session_state["asst_chat_msgs"]))
+                else:
+                    final_md = reply.answer_markdown
+                    st.markdown(final_md)
+                st.caption(f"Source: `{', '.join(reply.sources_used)}` • `{reply.data_provenance}`")
+
+            # Keep last 16 messages (and cap stored heavy video frames to last 2 videos for Cloud Run RAM safety!)
+            st.session_state["asst_chat_msgs"].append(
+                {
+                    "role": "assistant",
+                    "content": final_md,
+                    "sources": reply.sources_used,
+                    "provenance": reply.data_provenance,
+                    "sim_video": sim_res_obj,
+                }
+            )
+            vid_count = 0
+            for m in reversed(st.session_state["asst_chat_msgs"]):
+                if m.get("sim_video") is not None:
+                    vid_count += 1
+                    if vid_count > 2:
+                        m["sim_video"] = None
+            st.session_state["asst_chat_msgs"] = st.session_state["asst_chat_msgs"][-16:]
+
 
 
 def _render_camera_health(db: CrowdDatabase, venue: Any) -> None:
