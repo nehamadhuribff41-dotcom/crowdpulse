@@ -767,21 +767,40 @@ def test_calibrated_risk_levels_and_all_zones_active() -> None:
         assert max_share < 0.30, f"{scen}: single-zone monopoly detected: {zone_totals}"
 
 
-def test_citizens_eye_gps_stampede_zoom_and_onnx(tmp_path: Path) -> None:
+def test_citizens_eye_free_area_blur_enhance_and_onnx(tmp_path: Path) -> None:
     import cv2
+    from config.settings import SAMPLES_DIR
     from core.mobile_field import (
         MobileCrowdAnalyzer,
-        apply_digital_zoom,
+        compute_full_frame_area_metrics,
         compute_safer_exits_for_zone,
+        enhance_if_blurry,
         estimate_zone_from_gps,
     )
 
-    # 1. Digital zoom crop preserves proportional area
-    dummy = np.zeros((400, 600, 3), dtype=np.uint8)
-    z2 = apply_digital_zoom(dummy, zoom=2.0, pan_x=0.5, pan_y=0.5)
-    assert z2.shape[:2] == (200, 300)
+    # 1. Full-frame union free-area calculation (never shrinks to crowd border!)
+    # One 100x100 box inside a 500x500 frame = 4.0% occupied, 96.0% free
+    occ_pct, free_pct, _ = compute_full_frame_area_metrics([(50, 50, 150, 150)], 500, 500)
+    assert 3.5 <= occ_pct <= 4.5 and 95.5 <= free_pct <= 96.5
+    # Overlapping identical boxes MUST NOT double-count area
+    occ2, free2, _ = compute_full_frame_area_metrics([(50, 50, 150, 150), (50, 50, 150, 150)], 500, 500)
+    assert occ2 == occ_pct and free2 == free_pct
 
-    # 2. GPS Event Geofence registration, match vs unregistered fallback
+    # 2. Automatic blur & low-resolution enhancement upscales and sharpens
+    sample_vid = SAMPLES_DIR / "real_concourse_cctv.mp4"
+    cap = cv2.VideoCapture(str(sample_vid))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 25)
+    ok, frame = cap.read()
+    cap.release()
+    assert ok and frame is not None
+    small_blur = cv2.GaussianBlur(cv2.resize(frame, (480, 270)), (9, 9), 2.5)
+    enh, was_enh, b_before, b_after, note = enhance_if_blurry(small_blur)
+    assert was_enh is True
+    assert enh.shape[1] > small_blur.shape[1]
+    assert b_after > b_before
+    assert "Auto-enhanced" in note
+
+    # 3. GPS Event Geofence registration, match vs unregistered fallback
     db = CrowdDatabase(db_path=tmp_path / "ce.db")
     db.upsert_registered_event(
         {
@@ -793,7 +812,6 @@ def test_citizens_eye_gps_stampede_zoom_and_onnx(tmp_path: Path) -> None:
             "radius_m": 250.0,
         }
     )
-    # Inside geofence -> matches event & resolves a real zone + safer exits
     ev_in = db.match_event_by_gps(17.3855, 78.4869)
     assert ev_in is not None and ev_in["event_id"] == "EVT-HYD-1"
     venue = get_venue_presets()["festival_plaza"]
@@ -801,29 +819,24 @@ def test_citizens_eye_gps_stampede_zoom_and_onnx(tmp_path: Path) -> None:
     assert zone.zone_id in {z.zone_id for z in venue.zones}
     exits = compute_safer_exits_for_zone(venue, zone.zone_id, top_k=3)
     assert len(exits) >= 1 and all("direction" in ex and "exit_name" in ex for ex in exits)
-
-    # Outside geofence -> None (unregistered location: no fake zone/exit!)
     assert db.match_event_by_gps(17.4500, 78.5500) is None
     db.delete_registered_event("EVT-HYD-1")
     assert db.list_registered_events().empty
 
-    # 3. Neural ONNX hybrid detector runs on real concourse frame with calibrated stampede %
-    from config.settings import SAMPLES_DIR
-
-    sample_vid = SAMPLES_DIR / "real_concourse_cctv.mp4"
-    cap = cv2.VideoCapture(str(sample_vid))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 25)
-    ok, frame = cap.read()
-    cap.release()
-    assert ok and frame is not None
+    # 4. Real ONNX detection + full-frame free-space risk + sequential video reading
     analyzer = MobileCrowdAnalyzer()
-    res = analyzer.analyze_image(frame, est_area_m2=25.0, area_label="Citizen's Eye", zoom=1.0, dense_head_assist=True)
+    res = analyzer.analyze_image(frame, est_area_m2=25.0, area_label="Citizen's Eye")
     assert "onnx" in res.detector_backend or "yolo" in res.detector_backend
     assert res.peak_count >= 15
+    assert 0.0 <= res.occupied_area_pct <= 100.0
+    assert abs((res.occupied_area_pct + res.free_area_pct) - 100.0) <= 0.2
+    assert res.free_area_pct >= 50.0  # Open concourse hall must show large free space!
     assert 0.0 <= res.stampede_risk_pct <= 100.0
     assert res.plain_risk_label in {"Safe", "Moderate", "High Risk", "Danger"}
-    assert len(res.plain_advice) > 10
-    # Zoomed re-analysis runs cleanly and records zoom_level
-    res_z = analyzer.analyze_image(frame, est_area_m2=25.0, area_label="Citizen's Eye", zoom=2.0, pan_x=0.5, pan_y=0.4)
-    assert res_z.zoom_level == 2.0 and res_z.peak_count >= 1
+
+    # Video analysis must work sequentially & detect humans on real street CCTV too
+    vres = analyzer.analyze_video_file(SAMPLES_DIR / "real_street_cctv.mp4", max_samples=6)
+    assert vres.frames_analyzed >= 3 and vres.peak_count >= 8
+    assert abs((vres.occupied_area_pct + vres.free_area_pct) - 100.0) <= 0.2
+
 

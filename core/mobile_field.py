@@ -1,15 +1,16 @@
-"""Citizen's Eye & Mobile Field Crowd Analyzer (Accurate Neural Human Detection).
+"""Citizen's Eye & Mobile Field Crowd Analyzer.
 
-Privacy-by-design:
-  - Uses strictly ANONYMOUS neural human detection (`cv2.dnn` YOLOv8n ONNX +
-    optional filtered ShanghaiTech head detector on Cloud Run — ZERO PyTorch
-    required, ZERO TV/monitor/laptop false positives!).
+Key capabilities:
+  - Strictly ANONYMOUS neural human detection (`cv2.dnn` YOLOv8n ONNX + automatic
+    2x2 tiled rescue for small/distant people + automatic ShanghaiTech head rescue
+    for overhead/packed videos where full bodies are hidden — zero PyTorch required,
+    zero TV/monitor/laptop false positives!).
+  - Automatic blur & low-resolution detection: upscales (INTER_CUBIC, up to 1280px),
+    applies gentle CLAHE contrast recovery and unsharp sharpening BEFORE analysis.
+  - Full-Frame Free-Area Risk Model: computes the TRUE union pixel area occupied by
+    humans vs. total FREE area across the ENTIRE camera frame (never shrinking to the
+    crowd border!). Free space % directly drives crowd density & Stampede Risk %.
   - Zero personal info, zero facial embeddings, zero identities stored.
-  - Supports digital zoom crop (1.0x - 3.0x) with pan focus so distant crowds
-    are re-analyzed at full 640px neural resolution.
-  - Computes calibrated Crowd Risk, Stampede Risk %, plain-English safety
-    guidance, and (when GPS falls inside a registered event geofence)
-    automatic Zone identification & best safer exits via SmartCrowdRouter.
 """
 
 from __future__ import annotations
@@ -43,7 +44,9 @@ RISK_FLAGS = {
     "MEDICAL_HELP": "Medical Help Needed",
 }
 
-MAX_MOBILE_SIDE = 960
+MAX_MOBILE_SIDE = 1280
+BLUR_VARIANCE_THRESHOLD = 120.0
+LOW_RES_SIDE_THRESHOLD = 720
 
 
 @dataclass
@@ -66,10 +69,16 @@ class MobileAnalysisResult:
     stampede_risk_pct: float = 0.0
     crowd_feel: str = "Open"
     plain_risk_label: str = "Safe"
-    plain_advice: str = "Plenty of room to move safely."
+    plain_advice: str = "Plenty of free space to move safely."
     clustering_pressure: float = 0.0
     excluded_systems: int = 0
-    zoom_level: float = 1.0
+    occupied_area_pct: float = 0.0
+    free_area_pct: float = 100.0
+    was_enhanced: bool = False
+    blur_score_before: float = 0.0
+    blur_score_after: float = 0.0
+    enhanced_note: str = ""
+    head_rescue_used: bool = False
 
 
 def _resize_mobile(img: np.ndarray, max_side: int = MAX_MOBILE_SIDE) -> np.ndarray:
@@ -83,37 +92,117 @@ def _resize_mobile(img: np.ndarray, max_side: int = MAX_MOBILE_SIDE) -> np.ndarr
     return cv2.resize(img, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
 
 
-def apply_digital_zoom(
+def compute_blur_score(img_bgr: np.ndarray) -> float:
+    """Return Laplacian variance sharpness score (higher = sharper, <120 = blurry)."""
+    if img_bgr is None or img_bgr.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def enhance_if_blurry(
     img_bgr: np.ndarray,
-    zoom: float = 1.0,
-    pan_x: float = 0.5,
-    pan_y: float = 0.5,
-) -> np.ndarray:
-    """Crop a zoomed region centered at (pan_x, pan_y) in [0..1] for sharper distant detection."""
-    z = float(np.clip(zoom, 1.0, 3.5))
-    if img_bgr is None or img_bgr.size == 0 or z <= 1.02:
-        return img_bgr
+    blur_threshold: float = BLUR_VARIANCE_THRESHOLD,
+    min_side_target: int = LOW_RES_SIDE_THRESHOLD,
+    max_side: int = MAX_MOBILE_SIDE,
+) -> tuple[np.ndarray, bool, float, float, str]:
+    """Automatically upscale & sharpen blurry or low-resolution images/frames before detection.
+
+    Returns (processed_bgr, was_enhanced, blur_before, blur_after, note).
+    """
+    if img_bgr is None or img_bgr.size == 0:
+        return img_bgr, False, 0.0, 0.0, ""
+
     h, w = img_bgr.shape[:2]
-    cw = max(64, int(round(w / z)))
-    ch = max(64, int(round(h / z)))
-    cx = int(round(float(np.clip(pan_x, 0.0, 1.0)) * w))
-    cy = int(round(float(np.clip(pan_y, 0.0, 1.0)) * h))
-    x1 = int(np.clip(cx - cw // 2, 0, max(0, w - cw)))
-    y1 = int(np.clip(cy - ch // 2, 0, max(0, h - ch)))
-    crop = img_bgr[y1 : y1 + ch, x1 : x1 + cw]
-    return crop.copy()
+    longest = max(h, w)
+    blur_before = compute_blur_score(img_bgr)
+    is_blurry = blur_before < blur_threshold
+    is_low_res = longest < min_side_target
+
+    if not is_blurry and not is_low_res:
+        work = _resize_mobile(img_bgr, max_side=max_side)
+        return work, False, round(blur_before, 1), round(blur_before, 1), ""
+
+    # Step 1: Upscale cleanly with INTER_CUBIC (cap at max_side)
+    target_longest = min(max_side, max(int(round(longest * (1.6 if is_blurry else 1.5))), 960))
+    scale = target_longest / float(max(1, longest))
+    if scale > 1.05:
+        nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        work = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_CUBIC)
+    else:
+        work = _resize_mobile(img_bgr, max_side=max_side)
+
+    # Step 2: Gentle CLAHE local contrast boost on luminance channel (preserves natural skin/clothing colors)
+    lab = cv2.cvtColor(work, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_boost = clahe.apply(l_ch)
+    work = cv2.cvtColor(cv2.merge((l_boost, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+    # Step 3: Unsharp mask sharpening (stronger only when visibly blurry)
+    strength = 0.55 if is_blurry else 0.25
+    blurred = cv2.GaussianBlur(work, (0, 0), sigmaX=1.25)
+    work = cv2.addWeighted(work, 1.0 + strength, blurred, -strength, 0)
+
+    blur_after = compute_blur_score(work)
+    reasons = []
+    if is_blurry:
+        reasons.append("blurry")
+    if is_low_res:
+        reasons.append("low-res")
+    note = (
+        f"Auto-enhanced {' & '.join(reasons)} input "
+        f"({w}×{h} → {work.shape[1]}×{work.shape[0]}, sharpness {blur_before:.0f} → {blur_after:.0f})"
+    )
+    return work, True, round(blur_before, 1), round(blur_after, 1), note
 
 
-def _build_safety_heatmap(frame_bgr: np.ndarray, boxes: list[tuple[int, int, int, int]], alpha: float = 0.34) -> np.ndarray:
-    """Render Green -> Yellow -> Orange -> Red safety density overlay around real human detections."""
-    if not boxes:
-        return frame_bgr
+def compute_full_frame_area_metrics(
+    boxes: list[tuple[int, int, int, int]],
+    frame_w: int,
+    frame_h: int,
+) -> tuple[float, float, np.ndarray]:
+    """Compute TRUE union occupied % and free % across the ENTIRE frame (never crowd border!).
+
+    Returns (occupied_area_pct, free_area_pct, occupied_mask_uint8).
+    """
+    h, w = max(1, int(frame_h)), max(1, int(frame_w))
+    # Work at 1/2 scale mask for speed while staying pixel-accurate
+    mh, mw = max(1, h // 2), max(1, w // 2)
+    mask = np.zeros((mh, mw), dtype=np.uint8)
+    sx, sy = mw / float(w), mh / float(h)
+    for x1, y1, x2, y2 in boxes:
+        mx1 = int(np.clip(round(x1 * sx), 0, mw - 1))
+        my1 = int(np.clip(round(y1 * sy), 0, mh - 1))
+        mx2 = int(np.clip(round(x2 * sx), 0, mw))
+        my2 = int(np.clip(round(y2 * sy), 0, mh))
+        if mx2 > mx1 and my2 > my1:
+            mask[my1:my2, mx1:mx2] = 1
+    occupied_frac = float(np.mean(mask))
+    occupied_pct = float(np.clip(occupied_frac * 100.0, 0.0, 100.0))
+    free_pct = float(np.clip(100.0 - occupied_pct, 0.0, 100.0))
+    return round(occupied_pct, 1), round(free_pct, 1), mask
+
+
+def _build_full_frame_heatmap(
+    frame_bgr: np.ndarray,
+    boxes: list[tuple[int, int, int, int]],
+    occupied_area_pct: float,
+    free_area_pct: float,
+    alpha: float = 0.28,
+) -> np.ndarray:
+    """Render FULL-FRAME free-space vs crowd-density overlay (green = free open space, yellow/orange/red = packed)."""
     h, w = frame_bgr.shape[:2]
+    if not boxes:
+        # Subtle green wash indicating entire visible area is free
+        green = np.full_like(frame_bgr, (60, 145, 25), dtype=np.uint8)
+        return cv2.addWeighted(frame_bgr, 0.92, green, 0.08, 0)
+
     heat = np.zeros((h, w), dtype=np.float32)
-    sigma = max(24.0, min(w, h) * 0.085)
+    sigma = max(26.0, min(w, h) * 0.085)
     for x1, y1, x2, y2 in boxes:
         cx = int(np.clip((x1 + x2) * 0.5, 0, w - 1))
-        cy = int(np.clip(y1 + (y2 - y1) * 0.60, 0, h - 1))
+        cy = int(np.clip(y1 + (y2 - y1) * 0.55, 0, h - 1))
         r = int(sigma * 2.2)
         ox1, oy1 = max(0, cx - r), max(0, cy - r)
         ox2, oy2 = min(w, cx + r), min(h, cy + r)
@@ -123,26 +212,29 @@ def _build_safety_heatmap(frame_bgr: np.ndarray, boxes: list[tuple[int, int, int
         g = np.exp(-(((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sigma * sigma))).astype(np.float32)
         heat[oy1:oy2, ox1:ox2] += g
 
-    peak = float(np.max(heat))
-    if peak < 1e-4:
-        return frame_bgr
-    norm = np.clip(heat / max(peak, 2.2), 0.0, 1.0)
+    # Normalize against a fixed crowd-pressure scale (not always forcing red on 2 people!)
+    # so open scenes stay cool green/yellow and only truly dense pockets turn orange/red.
+    scale_denom = max(3.6, 5.2 if free_area_pct > 70.0 else 3.2)
+    norm = np.clip(heat / scale_denom, 0.0, 1.0)
     u8 = (norm * 255.0).astype(np.uint8)
+
     lut = np.zeros((256, 1, 3), dtype=np.uint8)
     for i in range(256):
         t = i / 255.0
-        if t < 0.33:
-            k = t / 0.33
+        if t < 0.35:
+            k = t / 0.35
             lut[i, 0] = (int(129 * (1 - k) + 21 * k), int(185 * (1 - k) + 204 * k), int(16 * (1 - k) + 250 * k))
-        elif t < 0.66:
-            k = (t - 0.33) / 0.33
+        elif t < 0.70:
+            k = (t - 0.35) / 0.35
             lut[i, 0] = (int(21 * (1 - k) + 22 * k), int(204 * (1 - k) + 115 * k), int(250 * (1 - k) + 249 * k))
         else:
-            k = (t - 0.66) / 0.34
+            k = (t - 0.70) / 0.30
             lut[i, 0] = (int(22 * (1 - k) + 68 * k), int(115 * (1 - k) + 68 * k), int(249 * (1 - k) + 239 * k))
     colored = cv2.applyColorMap(u8, lut)
-    mask = (norm > 0.10)[..., None].astype(np.float32) * alpha
-    blended = frame_bgr.astype(np.float32) * (1.0 - mask) + colored.astype(np.float32) * mask
+
+    # Full-frame tint: very light emerald on free areas, stronger G->Y->O->R on occupied pockets
+    eff_alpha = np.where(norm > 0.08, alpha * (0.55 + 0.45 * norm), 0.07)[..., None].astype(np.float32)
+    blended = frame_bgr.astype(np.float32) * (1.0 - eff_alpha) + colored.astype(np.float32) * eff_alpha
     return np.clip(blended, 0, 255).astype(np.uint8)
 
 
@@ -157,9 +249,41 @@ def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
     return inter / float(aa + ab - inter)
 
 
+def _nms_merge(
+    items: list[tuple[tuple[int, int, int, int], float]],
+    iou_th: float = 0.45,
+) -> list[tuple[int, int, int, int]]:
+    """Global NMS merge for multi-scale / tiled detections."""
+    if not items:
+        return []
+    boxes_xywh = [[x1, y1, max(1, x2 - x1), max(1, y2 - y1)] for (x1, y1, x2, y2), _ in items]
+    confs = [float(sc) for _, sc in items]
+    idxs = cv2.dnn.NMSBoxes(boxes_xywh, confs, 0.05, iou_th)
+    if len(idxs) == 0:
+        return []
+    kept: list[tuple[int, int, int, int]] = []
+    for i in np.array(idxs).flatten():
+        x, y, bw, bh = boxes_xywh[i]
+        cand = (x, y, x + bw, y + bh)
+        # Also suppress near-duplicate boxes heavily contained (>80%) inside a larger box of higher score
+        c_area = max(1, bw * bh)
+        dup = False
+        for k in kept:
+            ix1, iy1 = max(cand[0], k[0]), max(cand[1], k[1])
+            ix2, iy2 = min(cand[2], k[2]), min(cand[3], k[3])
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            k_area = max(1, (k[2] - k[0]) * (k[3] - k[1]))
+            if inter / float(min(c_area, k_area)) > 0.80:
+                dup = True
+                break
+        if not dup:
+            kept.append(cand)
+    return kept
+
+
 def _compute_clustering_pressure(boxes: list[tuple[int, int, int, int]], w: int, h: int) -> float:
-    """Measure tight shoulder-to-shoulder clustering pressure in [0..1] from nearest-neighbor spacing."""
-    if len(boxes) < 4:
+    """Measure tight shoulder-to-shoulder clustering pressure in [0..1] across the whole frame."""
+    if len(boxes) < 6:
         return 0.0
     centers = np.array([[(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5] for b in boxes], dtype=np.float32)
     diag = math.hypot(max(1, w), max(1, h))
@@ -167,37 +291,36 @@ def _compute_clustering_pressure(boxes: list[tuple[int, int, int, int]], w: int,
     dist = np.linalg.norm(diff, axis=2) / diag
     np.fill_diagonal(dist, 999.0)
     nn = np.min(dist, axis=1)
-    # Count fraction of people whose nearest neighbor is within 8.5% of frame diagonal
-    close_frac = float(np.mean(nn < 0.085))
-    return float(np.clip(close_frac, 0.0, 1.0))
+    # Tight proximity threshold scaled to full frame diagonal (6.5%)
+    return float(np.clip(float(np.mean(nn < 0.065)), 0.0, 1.0))
 
 
-def _plain_guidance(stampede_pct: float, density: float, count: int) -> tuple[str, str, str]:
+def _plain_guidance(stampede_pct: float, free_area_pct: float, count: int) -> tuple[str, str, str]:
     """Return (crowd_feel, plain_risk_label, plain_advice) in simple everyday English."""
     if count == 0:
-        return "Empty / Clear", "Safe", "No crowd spotted in this view. Space looks clear."
-    if stampede_pct >= 75.0 or density >= 3.2:
+        return "Empty / Clear", "Safe", "No crowd spotted in this view — full open space visible."
+    if stampede_pct >= 75.0 or free_area_pct <= 45.0:
         return (
             "Packed",
             "Danger",
-            "Very tight crowd — high chance of pushing or crushing. Do NOT push forward. Move sideways toward an open edge or nearest exit right away.",
+            f"Very little free space left ({free_area_pct:.0f}% free). High risk of pushing or crushing — do NOT push forward. Move sideways toward an open edge or nearest exit right away.",
         )
-    if stampede_pct >= 50.0 or density >= 2.0:
+    if stampede_pct >= 50.0 or free_area_pct <= 60.0:
         return (
             "Tight",
             "High Risk",
-            "Crowd is getting tight and slow. Keep arms near your chest, stay away from barricades or narrow stairs, and head toward a less crowded exit.",
+            f"Crowd is tightening ({free_area_pct:.0f}% free space). Keep arms near your chest, avoid narrow stairs or barricades, and move toward an open area or exit.",
         )
-    if stampede_pct >= 28.0 or density >= 1.0:
+    if stampede_pct >= 28.0 or free_area_pct <= 76.0:
         return (
             "Busy",
             "Moderate",
-            "Noticeably busy but still moving. Stay alert near bottlenecks and keep an eye on the nearest open way out.",
+            f"Moderately busy with {free_area_pct:.0f}% free space still open. Stay aware near bottlenecks and keep track of open paths around you.",
         )
     return (
         "Open",
         "Safe",
-        "Comfortable space to walk around freely. Keep enjoying safely!",
+        f"Plenty of free space ({free_area_pct:.0f}% open area). Comfortable to move around freely and safely.",
     )
 
 
@@ -206,10 +329,8 @@ def estimate_zone_from_gps(event: dict[str, Any], venue: Any, lat: float, lon: f
     radius = max(25.0, float(event.get("radius_m", 300.0)))
     clat = float(event["center_lat"])
     clon = float(event["center_lon"])
-    # Approximate local East/North offset in meters
     dy_m = (lat - clat) * 111_320.0
     dx_m = (lon - clon) * 111_320.0 * max(0.2, math.cos(math.radians(clat)))
-    # Normalize [-radius, +radius] -> [0..1] (North=top y=0, South=bottom y=1)
     nx = float(np.clip(0.5 + (dx_m / (2.0 * radius)), 0.0, 0.9999))
     ny = float(np.clip(0.5 - (dy_m / (2.0 * radius)), 0.0, 0.9999))
     for z in venue.zones:
@@ -220,7 +341,7 @@ def estimate_zone_from_gps(event: dict[str, Any], venue: Any, lat: float, lon: f
 
 def _compass_direction(src_xy: tuple[float, float], dst_xy: tuple[float, float]) -> str:
     dx = dst_xy[0] - src_xy[0]
-    dy = dst_xy[1] - src_xy[1]  # image space: +y is South
+    dy = dst_xy[1] - src_xy[1]
     if abs(dx) < 0.06 and abs(dy) < 0.06:
         return "Here"
     ns = "North" if dy < -0.08 else ("South" if dy > 0.08 else "")
@@ -277,7 +398,6 @@ def compute_safer_exits_for_zone(
                 "color": color,
             }
         )
-    # Fallback: list nearest open exits directly if router returned empty
     if not exits:
         closed = closed_zones or set()
         for z in venue.zones:
@@ -299,14 +419,17 @@ def compute_safer_exits_for_zone(
 
 
 class MobileCrowdAnalyzer:
-    """Accurate anonymous human detector tuned for mobile camera photos & short videos.
+    """High-accuracy anonymous human detector with auto blur enhancement & full-frame free-area risk.
 
-    Priority:
-      1. `cv2.dnn` Hybrid Neural ONNX (`yolov8n.onnx` COCO person + screen/TV/laptop
-         suppression + high-confidence `crowdpulse_shanghaitech_yolov8n.onnx` heads) —
-         works cleanly on slim Cloud Run containers with ZERO PyTorch & ZERO TV false positives!
-      2. Local `ultralytics` YOLOv8n (`class 0: person`) if ONNX models are missing.
-      3. OpenCV HOG / silhouette fallback only if zero neural weights exist anywhere.
+    Detection pipeline (works cleanly on BOTH Cloud Run & local with zero PyTorch!):
+      1. Auto-enhance blurry/low-res frames (`INTER_CUBIC` upscale + CLAHE + unsharp mask).
+      2. Full-frame `yolov8n.onnx` (`COCO class 0: person`, `conf=0.18`) + non-human screen
+         exclusion (`tv/monitor`, `laptop`, `keyboard`, `cell phone`).
+      3. Automatic 2x2 overlapping tiled rescue with `yolov8n.onnx` whenever full-frame
+         finds `<= 5` people (recovers tiny/distant pedestrians in wide or aerial videos!).
+      4. Automatic `crowdpulse_shanghaitech_yolov8n.onnx` head rescue whenever COCO finds
+         `<= 2` people in a non-blank scene (recovers overhead/packed crowd videos where full
+         bodies are hidden!) — or whenever `dense_head_assist=True`.
     """
 
     def __init__(
@@ -372,7 +495,7 @@ class MobileCrowdAnalyzer:
         return blob, scale, pad_x, pad_y, w, h
 
     @staticmethod
-    def _decode_boxes(
+    def _decode_scored(
         preds: np.ndarray,
         scores: np.ndarray,
         conf_th: float,
@@ -381,114 +504,158 @@ class MobileCrowdAnalyzer:
         pad_y: int,
         w: int,
         h: int,
-        min_w: int = 10,
+        min_w: int = 8,
         min_h: int = 10,
-        iou_th: float = 0.45,
-    ) -> list[tuple[int, int, int, int]]:
+        ox: int = 0,
+        oy: int = 0,
+    ) -> list[tuple[tuple[int, int, int, int], float]]:
         mask = scores >= conf_th
         if not np.any(mask):
             return []
-        sel_p = preds[mask]
-        sel_s = scores[mask]
-        boxes_xywh = []
-        confs = []
-        for p, sc in zip(sel_p, sel_s):
+        out: list[tuple[tuple[int, int, int, int], float]] = []
+        for p, sc in zip(preds[mask], scores[mask]):
             cx, cy, bw, bh = float(p[0]), float(p[1]), float(p[2]), float(p[3])
-            x1 = int(np.clip((cx - bw * 0.5 - pad_x) / scale, 0, w - 1))
-            y1 = int(np.clip((cy - bh * 0.5 - pad_y) / scale, 0, h - 1))
-            x2 = int(np.clip((cx + bw * 0.5 - pad_x) / scale, 0, w - 1))
-            y2 = int(np.clip((cy + bh * 0.5 - pad_y) / scale, 0, h - 1))
+            x1 = int(np.clip((cx - bw * 0.5 - pad_x) / scale, 0, w - 1)) + ox
+            y1 = int(np.clip((cy - bh * 0.5 - pad_y) / scale, 0, h - 1)) + oy
+            x2 = int(np.clip((cx + bw * 0.5 - pad_x) / scale, 0, w - 1)) + ox
+            y2 = int(np.clip((cy + bh * 0.5 - pad_y) / scale, 0, h - 1)) + oy
             if (x2 - x1) >= min_w and (y2 - y1) >= min_h:
-                boxes_xywh.append([x1, y1, x2 - x1, y2 - y1])
-                confs.append(float(sc))
-        if not boxes_xywh:
-            return []
-        idxs = cv2.dnn.NMSBoxes(boxes_xywh, confs, conf_th, iou_th)
-        if len(idxs) == 0:
-            return []
-        return [
-            (boxes_xywh[i][0], boxes_xywh[i][1], boxes_xywh[i][0] + boxes_xywh[i][2], boxes_xywh[i][1] + boxes_xywh[i][3])
-            for i in np.array(idxs).flatten()
-        ]
+                out.append(((x1, y1, x2, y2), float(sc)))
+        return out
+
+    def _run_coco_tiled(
+        self,
+        coco_net: Any,
+        frame_bgr: np.ndarray,
+        person_conf: float = 0.22,
+    ) -> list[tuple[tuple[int, int, int, int], float]]:
+        """2x2 overlapping tiled inference so small/distant humans appear ~2x larger to YOLOv8n."""
+        h, w = frame_bgr.shape[:2]
+        tw = int(w * 0.58)
+        th = int(h * 0.58)
+        xs = [0, max(0, w - tw)]
+        ys = [0, max(0, h - th)]
+        collected: list[tuple[tuple[int, int, int, int], float]] = []
+        for oy in ys:
+            for ox in xs:
+                tile = frame_bgr[oy : oy + th, ox : ox + tw]
+                blob, scale, px, py, tile_w, tile_h = self._letterbox(tile, imgsz=640)
+                coco_net.setInput(blob)
+                preds = coco_net.forward()[0].T
+                collected.extend(
+                    self._decode_scored(preds, preds[:, 4], person_conf, scale, px, py, tile_w, tile_h, min_w=10, min_h=12, ox=ox, oy=oy)
+                )
+        return collected
 
     def _detect_onnx_hybrid(
         self,
         frame_bgr: np.ndarray,
-        person_conf: float = 0.20,
-        head_conf: float = 0.50,
+        person_conf: float = 0.18,
+        head_conf: float = 0.48,
         dense_head_assist: bool = False,
-    ) -> tuple[list[tuple[int, int, int, int]], int, str]:
-        """Run YOLOv8n ONNX person detector + non-human screen suppression + filtered head supplement."""
+        allow_tiled_rescue: bool = True,
+    ) -> tuple[list[tuple[int, int, int, int]], int, str, bool]:
+        """Run YOLOv8n ONNX person + screen suppression + auto tiled rescue + auto head rescue."""
         coco_net, stft_net = self._ensure_onnx_nets()
         if coco_net is None:
-            return [], 0, ""
+            return [], 0, "", False
 
-        blob, scale, px, py, w, h = self._letterbox(frame_bgr, imgsz=640)
+        h, w = frame_bgr.shape[:2]
+        blob, scale, px, py, _, _ = self._letterbox(frame_bgr, imgsz=640)
         coco_net.setInput(blob)
         preds = coco_net.forward()[0].T  # (8400, 84)
 
         # Class 0 = REAL PERSON only
-        person_boxes = self._decode_boxes(
-            preds, preds[:, 4], person_conf, scale, px, py, w, h, min_w=10, min_h=14, iou_th=0.45
-        )
-        # Non-human electronics/systems: tv/monitor(62), laptop(63), keyboard(66), cell phone(67)
+        scored_persons = self._decode_scored(preds, preds[:, 4], person_conf, scale, px, py, w, h, min_w=8, min_h=10)
+        # Non-human screens/electronics: tv/monitor(62), laptop(63), keyboard(66), cell phone(67)
         sys_cols = [c + 4 for c in _COCO_SYSTEM_CLASSES]
         sys_scores = preds[:, sys_cols].max(axis=1)
-        system_boxes = self._decode_boxes(
-            preds, sys_scores, 0.22, scale, px, py, w, h, min_w=14, min_h=12, iou_th=0.45
+        system_boxes = _nms_merge(
+            self._decode_scored(preds, sys_scores, 0.22, scale, px, py, w, h, min_w=14, min_h=12),
+            iou_th=0.45,
         )
 
-        # Supplement dense/seated crowds with high-precision head boxes that are NOT inside any screen/system or person box
+        # Auto 2x2 tiled rescue if full-frame found few people (helps wide/distant/aerial videos!)
+        tiled_used = False
+        initial_cnt = len(_nms_merge(scored_persons, iou_th=0.45))
+        if allow_tiled_rescue and initial_cnt <= 5 and max(h, w) >= 480:
+            tiled_items = self._run_coco_tiled(coco_net, frame_bgr, person_conf=0.24)
+            if tiled_items:
+                scored_persons.extend(tiled_items)
+                tiled_used = True
+
+        person_boxes = _nms_merge(scored_persons, iou_th=0.45)
+
+        # Automatic head rescue for overhead/aerial/packed videos where COCO finds <= 2 people
+        # (OR opt-in dense_head_assist for packed outdoor crowds), ALWAYS excluding TVs/monitors/laptops!
+        mean_luma = float(np.mean(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)))
+        auto_rescue = (len(person_boxes) <= 2) and (mean_luma > 18.0) and (stft_net is not None)
+        use_heads = (dense_head_assist or auto_rescue) and (stft_net is not None)
         extra_heads: list[tuple[int, int, int, int]] = []
-        if dense_head_assist and stft_net is not None:
+        head_rescue_used = False
+
+        if use_heads:
+            eff_hconf = 0.36 if auto_rescue and not dense_head_assist else head_conf
             stft_net.setInput(blob)
             h_preds = stft_net.forward()[0].T  # (8400, 5)
-            raw_heads = self._decode_boxes(
-                h_preds, h_preds[:, 4], head_conf, scale, px, py, w, h, min_w=10, min_h=10, iou_th=0.45
+            raw_heads = _nms_merge(
+                self._decode_scored(h_preds, h_preds[:, 4], eff_hconf, scale, px, py, w, h, min_w=7, min_h=7),
+                iou_th=0.45,
             )
             for hx1, hy1, hx2, hy2 in raw_heads:
                 hcx, hcy = (hx1 + hx2) * 0.5, (hy1 + hy2) * 0.5
-                # Reject heads falling inside a detected TV, monitor, laptop, keyboard, or phone
                 if any(sx1 <= hcx <= sx2 and sy1 <= hcy <= sy2 for sx1, sy1, sx2, sy2 in system_boxes):
                     continue
-                # Reject heads already accounted for inside a full-body person box
                 if any(px1 <= hcx <= px2 and py1 <= hcy <= py2 for px1, py1, px2, py2 in person_boxes):
                     continue
-                # Reject very extreme ceiling-edge or bottom-desk corner artifacts
                 bw, bh = hx2 - hx1, hy2 - hy1
                 if bw > w * 0.35 or bh > h * 0.35:
                     continue
                 extra_heads.append((hx1, hy1, hx2, hy2))
+            if extra_heads and auto_rescue:
+                head_rescue_used = True
 
         all_people = person_boxes + extra_heads
-        backend = "yolov8n_onnx+heads_anon" if (dense_head_assist and stft_net is not None) else "yolov8n_onnx_person_anon"
-        return all_people, len(system_boxes), backend
+        if head_rescue_used:
+            backend = "yolov8n_onnx+head_rescue_anon"
+        elif dense_head_assist and extra_heads:
+            backend = "yolov8n_onnx+heads_anon"
+        elif tiled_used:
+            backend = "yolov8n_onnx_tiled_anon"
+        else:
+            backend = "yolov8n_onnx_person_anon"
+        return all_people, len(system_boxes), backend, head_rescue_used
 
-    def _detect_people_anon(self, frame_bgr: np.ndarray, dense_head_assist: bool = True) -> tuple[list[tuple[int, int, int, int]], int, str]:
-        """Return (human_boxes, excluded_systems_count, backend_name)."""
-        # Tier 1: Real neural ONNX detection via cv2.dnn (accurate on BOTH Cloud Run & local, zero TV false positives!)
+    def _detect_people_anon(
+        self,
+        frame_bgr: np.ndarray,
+        dense_head_assist: bool = False,
+        allow_tiled_rescue: bool = True,
+    ) -> tuple[list[tuple[int, int, int, int]], int, str, bool]:
+        """Return (human_boxes, excluded_systems_count, backend_name, head_rescue_used)."""
         coco_net, _ = self._ensure_onnx_nets()
         if coco_net is not None:
             try:
-                boxes, sys_cnt, backend = self._detect_onnx_hybrid(frame_bgr, dense_head_assist=dense_head_assist)
-                return boxes, sys_cnt, backend
+                return self._detect_onnx_hybrid(
+                    frame_bgr,
+                    dense_head_assist=dense_head_assist,
+                    allow_tiled_rescue=allow_tiled_rescue,
+                )
             except Exception:
                 pass
 
-        # Tier 2: Local Ultralytics PyTorch YOLOv8n fallback
         yolo = self._try_load_yolo()
         if yolo is not None:
             try:
-                res = yolo.predict(frame_bgr, classes=[0], conf=0.22, imgsz=640, verbose=False)[0]
+                res = yolo.predict(frame_bgr, classes=[0], conf=0.18, imgsz=640, verbose=False)[0]
                 boxes = []
                 if res.boxes is not None:
                     for b in res.boxes.xyxy.cpu().numpy():
                         boxes.append((int(b[0]), int(b[1]), int(b[2]), int(b[3])))
-                return boxes, 0, "yolov8n_person_anon"
+                return boxes, 0, "yolov8n_person_anon", False
             except Exception:
                 pass
 
-        # Tier 3: OpenCV HOG fallback (only when zero neural weights exist)
         h, w = frame_bgr.shape[:2]
         body_boxes: list[tuple[int, int, int, int]] = []
         if self._hog is not None:
@@ -498,16 +665,12 @@ class MobileCrowdAnalyzer:
                 for (x, y, bw, bh), wt in zip(rects, weights if len(weights) else []):
                     sc = float(wt[0]) if hasattr(wt, "__len__") else float(wt)
                     if sc >= 0.40:
-                        scored.append((sc, (int(x), int(y), int(min(w - 1, x + bw)), int(min(h - 1, y + bh)))))
-                scored.sort(key=lambda t: -t[0])
-                for _, box in scored:
-                    if all(_iou(box, kept) < 0.35 for kept in body_boxes):
-                        body_boxes.append(box)
-                return body_boxes, 0, "opencv_hog_anon"
+                        scored.append(((int(x), int(y), int(min(w - 1, x + bw)), int(min(h - 1, y + bh))), sc))
+                return _nms_merge(scored, iou_th=0.45), 0, "opencv_hog_anon", False
             except Exception:
                 pass
 
-        return [], 0, "no_human_model_available"
+        return [], 0, "no_human_model_available", False
 
     def _annotate(
         self,
@@ -516,9 +679,10 @@ class MobileCrowdAnalyzer:
         stampede_pct: float,
         plain_label: str,
         safety_color_hex: str,
-        area_label: str,
+        occupied_pct: float,
+        free_pct: float,
     ) -> np.ndarray:
-        out = _build_safety_heatmap(frame_bgr, boxes, alpha=0.34)
+        out = _build_full_frame_heatmap(frame_bgr, boxes, occupied_pct, free_pct, alpha=0.28)
         h, w = out.shape[:2]
         hx = safety_color_hex.lstrip("#")
         col_bgr = (int(hx[4:6], 16), int(hx[2:4], 16), int(hx[0:2], 16))
@@ -526,33 +690,65 @@ class MobileCrowdAnalyzer:
         for (x1, y1, x2, y2) in boxes:
             cv2.rectangle(out, (x1, y1), (x2, y2), (129, 185, 16), 2)
 
-        # Clean, crisp, easy-to-read top banner (never clipped on narrow phone screens)
+        # Clean top banner showing People, FULL-FRAME Free Space %, Risk Label & Stampede %
         bar_h = 34
         cv2.rectangle(out, (0, 0), (w, bar_h), (11, 18, 33), -1)
         cv2.line(out, (0, bar_h), (w, bar_h), col_bgr, 2)
-        hud = f"{len(boxes)} People  |  {plain_label}  |  Stampede Risk: {stampede_pct:.0f}%"
-        cv2.putText(out, hud, (12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (244, 248, 255), 1, cv2.LINE_AA)
+        hud = f"{len(boxes)} People | Free Space: {free_pct:.0f}% | {plain_label} | Stampede: {stampede_pct:.0f}%"
+        cv2.putText(out, hud, (12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (244, 248, 255), 1, cv2.LINE_AA)
         return out
 
-    def _score_from_boxes(
+    def _score_from_full_frame(
         self,
         boxes: list[tuple[int, int, int, int]],
         w: int,
         h: int,
         est_area_m2: float,
         risk_flag: str,
-        zoom_level: float = 1.0,
-    ) -> tuple[float, float, float, str, str, float, str, str, str]:
+    ) -> tuple[float, float, float, str, str, float, str, str, str, float, float, float]:
+        """Compute physically grounded crowd density & Stampede Risk % using the FULL frame & FREE area."""
         count = len(boxes)
-        # Zooming narrows visible floor area by zoom^2 so density stays physically meaningful
-        eff_area = max(3.5, float(est_area_m2) / max(1.0, (zoom_level ** 1.6)))
-        density = float(count) / eff_area
+        occ_pct, free_pct, _ = compute_full_frame_area_metrics(boxes, w, h)
         cluster_p = _compute_clustering_pressure(boxes, w, h)
 
-        # Calibrated Stampede Risk % (combines physical density + tight shoulder-to-shoulder clustering + hazard tag)
-        dens_pct = float(np.clip((density / 3.6) * 82.0, 0.0, 88.0))
-        cluster_bonus = (cluster_p * 24.0) if count >= 8 else (cluster_p * 10.0)
-        stampede_pct = float(np.clip(dens_pct + cluster_bonus, 0.0, 99.0))
+        # Full-frame occupancy-based density (people per estimated total visible area)
+        # Uses FULL scene area, NEVER shrinking to the crowd's bounding box!
+        if count > 0:
+            avg_box_h_frac = float(np.mean([(b[3] - b[1]) / max(1.0, float(h)) for b in boxes]))
+        else:
+            avg_box_h_frac = 0.25
+        # Infer rough full-scene floor area when caller uses default 25 m²:
+        # tiny people (overhead hall/plaza) imply a much larger total area than close-up portraits
+        if est_area_m2 == 25.0 and count > 0:
+            inferred_area = float(np.clip((0.18 / max(0.03, avg_box_h_frac)) ** 1.35 * 22.0, 12.0, 220.0))
+        else:
+            inferred_area = max(4.0, float(est_area_m2))
+        density = float(count) / inferred_area
+
+        if count == 0:
+            stampede_pct = 0.0
+        else:
+            # 1. Full-frame occupied area % (0% free = extreme danger; 90% free = very safe!)
+            coverage_risk = float(np.clip((occ_pct / 58.0) * 100.0, 0.0, 95.0))
+            # 2. Crowd-to-free-space compression ratio
+            compression_ratio = occ_pct / max(15.0, free_pct)
+            compression_risk = float(np.clip(compression_ratio * 60.0, 0.0, 88.0))
+            # 3. Local clustering bonus — DAMPENED by free_area so open halls never falsely spike!
+            free_damp = float(np.clip((100.0 - free_pct) / 45.0, 0.08, 1.0))
+            cluster_risk = cluster_p * 100.0 * free_damp
+            # 4. Head-count safety boost ONLY for very dense overhead scenes (small head boxes, high count)
+            overhead_bonus = 0.0
+            if count >= 35 and avg_box_h_frac < 0.12:
+                overhead_bonus = float(np.clip((count - 30) * 0.45, 0.0, 28.0))
+
+            stampede_pct = float(
+                np.clip(
+                    0.58 * coverage_risk + 0.24 * compression_risk + 0.18 * cluster_risk + overhead_bonus,
+                    0.0,
+                    99.0,
+                )
+            )
+
         if risk_flag == "BLOCKED_EXIT":
             stampede_pct = max(stampede_pct, 76.0)
         elif risk_flag == "MEDICAL_HELP":
@@ -563,9 +759,8 @@ class MobileCrowdAnalyzer:
             stampede_pct = max(stampede_pct, 48.0)
 
         risk = round(stampede_pct, 1)
-        s_score, s_lbl, s_col = compute_safety_score(risk)
-        crowd_feel, plain_label, plain_advice = _plain_guidance(stampede_pct, density, count)
-        # Match color strictly to plain_label
+        s_score, s_lbl, _ = compute_safety_score(risk)
+        crowd_feel, plain_label, plain_advice = _plain_guidance(stampede_pct, free_pct, count)
         if plain_label == "Danger":
             s_col = "#EF4444"
         elif plain_label == "High Risk":
@@ -585,6 +780,9 @@ class MobileCrowdAnalyzer:
             crowd_feel,
             plain_label,
             plain_advice,
+            occ_pct,
+            free_pct,
+            round(cluster_p, 2),
         )
 
     def analyze_image(
@@ -593,21 +791,16 @@ class MobileCrowdAnalyzer:
         est_area_m2: float = 25.0,
         area_label: str = "Crowd View",
         risk_flag: str = "NONE",
-        zoom: float = 1.0,
-        pan_x: float = 0.5,
-        pan_y: float = 0.5,
-        dense_head_assist: bool = True,
+        dense_head_assist: bool = False,
     ) -> MobileAnalysisResult:
         t0 = time.perf_counter()
-        zoomed = apply_digital_zoom(image_bgr, zoom=zoom, pan_x=pan_x, pan_y=pan_y)
-        work = _resize_mobile(zoomed)
+        work, was_enh, blur_b, blur_a, enh_note = enhance_if_blurry(image_bgr)
         h, w = work.shape[:2]
-        boxes, excluded_sys, backend = self._detect_people_anon(work, dense_head_assist=dense_head_assist)
-        cluster_p = _compute_clustering_pressure(boxes, w, h)
-        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv = self._score_from_boxes(
-            boxes, w, h, est_area_m2, risk_flag, zoom_level=zoom
+        boxes, excluded_sys, backend, head_rescue = self._detect_people_anon(work, dense_head_assist=dense_head_assist)
+        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv, occ_pct, free_pct, cluster_p = (
+            self._score_from_full_frame(boxes, w, h, est_area_m2, risk_flag)
         )
-        ann = self._annotate(work, boxes, stampede_pct, plain_lbl, s_col, area_label)
+        ann = self._annotate(work, boxes, stampede_pct, plain_lbl, s_col, occ_pct, free_pct)
         ms = (time.perf_counter() - t0) * 1000.0
         return MobileAnalysisResult(
             annotated_bgr=ann,
@@ -616,7 +809,7 @@ class MobileCrowdAnalyzer:
             peak_count=len(boxes),
             avg_count=float(len(boxes)),
             frames_analyzed=1,
-            est_area_m2=round(max(3.5, float(est_area_m2) / max(1.0, zoom ** 1.6)), 1),
+            est_area_m2=round(float(est_area_m2), 1),
             density_ppm2=density,
             risk_score=risk,
             safety_score=s_score,
@@ -629,9 +822,15 @@ class MobileCrowdAnalyzer:
             crowd_feel=feel,
             plain_risk_label=plain_lbl,
             plain_advice=plain_adv,
-            clustering_pressure=round(cluster_p, 2),
+            clustering_pressure=cluster_p,
             excluded_systems=excluded_sys,
-            zoom_level=float(zoom),
+            occupied_area_pct=occ_pct,
+            free_area_pct=free_pct,
+            was_enhanced=was_enh,
+            blur_score_before=blur_b,
+            blur_score_after=blur_a,
+            enhanced_note=enh_note,
+            head_rescue_used=head_rescue,
         )
 
     def analyze_video_file(
@@ -640,56 +839,71 @@ class MobileCrowdAnalyzer:
         est_area_m2: float = 25.0,
         area_label: str = "Crowd View",
         risk_flag: str = "NONE",
-        max_samples: int = 10,
-        zoom: float = 1.0,
-        pan_x: float = 0.5,
-        pan_y: float = 0.5,
-        dense_head_assist: bool = True,
+        max_samples: int = 12,
+        dense_head_assist: bool = False,
     ) -> MobileAnalysisResult:
-        """Sample evenly spaced frames from an uploaded mobile video clip."""
+        """Read video sequentially (avoids broken phone VFR seeks), auto-enhance blurry frames, and pick peak crowd frame."""
         t0 = time.perf_counter()
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise ValueError("Could not open uploaded video clip. Try MP4/MOV/AVI format.")
 
-        total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-        step = max(1, total_frames // max_samples)
+        # Read up to ~360 frames sequentially, skipping near-black fade-ins, then sample evenly
+        total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        stride = max(1, total_est // (max_samples * 2)) if total_est > max_samples * 2 else 1
+        candidates: list[np.ndarray] = []
+        raw_idx = 0
+        while cap.isOpened() and len(candidates) < max_samples * 2 and raw_idx < 1200:
+            ok, raw = cap.read()
+            if not ok:
+                break
+            if raw_idx % stride == 0:
+                if float(np.mean(raw)) >= 14.0:  # skip black intro/fade frames
+                    candidates.append(raw)
+            raw_idx += 1
+        cap.release()
+
+        if not candidates:
+            raise ValueError("No readable video frames found in uploaded clip.")
+
+        # Evenly pick up to max_samples frames
+        if len(candidates) > max_samples:
+            idxs = np.linspace(0, len(candidates) - 1, max_samples, dtype=int)
+            sampled = [candidates[i] for i in idxs]
+        else:
+            sampled = candidates
+
         best_frame = None
         best_boxes: list[tuple[int, int, int, int]] = []
+        best_enh = (False, 0.0, 0.0, "")
+        best_rescue = False
         counts: list[int] = []
         backend = "yolov8n_onnx_person_anon"
         total_excl = 0
 
-        idx = 0
-        while cap.isOpened() and len(counts) < max_samples:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, raw = cap.read()
-            if not ret:
-                break
-            zoomed = apply_digital_zoom(raw, zoom=zoom, pan_x=pan_x, pan_y=pan_y)
-            work = _resize_mobile(zoomed)
-            boxes, excl, backend = self._detect_people_anon(work, dense_head_assist=dense_head_assist)
+        for raw in sampled:
+            work, was_enh, blur_b, blur_a, enh_note = enhance_if_blurry(raw)
+            boxes, excl, cur_backend, head_rescue = self._detect_people_anon(
+                work,
+                dense_head_assist=dense_head_assist,
+                allow_tiled_rescue=True,
+            )
             total_excl = max(total_excl, excl)
             counts.append(len(boxes))
             if best_frame is None or len(boxes) >= len(best_boxes):
                 best_frame = work
                 best_boxes = boxes
-            idx += step
-            if idx >= total_frames:
-                break
-        cap.release()
-
-        if best_frame is None:
-            raise ValueError("No readable video frames found in uploaded clip.")
+                best_enh = (was_enh, blur_b, blur_a, enh_note)
+                best_rescue = head_rescue
+                backend = cur_backend
 
         h, w = best_frame.shape[:2]
         peak_c = max(counts)
         avg_c = float(np.mean(counts))
-        cluster_p = _compute_clustering_pressure(best_boxes, w, h)
-        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv = self._score_from_boxes(
-            best_boxes, w, h, est_area_m2, risk_flag, zoom_level=zoom
+        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv, occ_pct, free_pct, cluster_p = (
+            self._score_from_full_frame(best_boxes, w, h, est_area_m2, risk_flag)
         )
-        ann = self._annotate(best_frame, best_boxes, stampede_pct, plain_lbl, s_col, area_label)
+        ann = self._annotate(best_frame, best_boxes, stampede_pct, plain_lbl, s_col, occ_pct, free_pct)
         ms = (time.perf_counter() - t0) * 1000.0
         return MobileAnalysisResult(
             annotated_bgr=ann,
@@ -697,8 +911,8 @@ class MobileCrowdAnalyzer:
             people_count=peak_c,
             peak_count=peak_c,
             avg_count=round(avg_c, 1),
-            frames_analyzed=len(counts),
-            est_area_m2=round(max(3.5, float(est_area_m2) / max(1.0, zoom ** 1.6)), 1),
+            frames_analyzed=len(sampled),
+            est_area_m2=round(float(est_area_m2), 1),
             density_ppm2=density,
             risk_score=risk,
             safety_score=s_score,
@@ -711,9 +925,15 @@ class MobileCrowdAnalyzer:
             crowd_feel=feel,
             plain_risk_label=plain_lbl,
             plain_advice=plain_adv,
-            clustering_pressure=round(cluster_p, 2),
+            clustering_pressure=cluster_p,
             excluded_systems=total_excl,
-            zoom_level=float(zoom),
+            occupied_area_pct=occ_pct,
+            free_area_pct=free_pct,
+            was_enhanced=best_enh[0],
+            blur_score_before=best_enh[1],
+            blur_score_after=best_enh[2],
+            enhanced_note=best_enh[3],
+            head_rescue_used=best_rescue,
         )
 
 
@@ -765,7 +985,7 @@ def submit_blind_spot_report(
                 behavior_tag=f"MOBILE_{reporter_role}",
                 action_text=(
                     f"{reporter_role.title()} '{reporter_name}' reported {analysis.peak_count} pax "
-                    f"(Stampede Risk {analysis.stampede_risk_pct:.0f}%) at '{area_label}'. "
+                    f"({analysis.free_area_pct:.0f}% free space, Stampede Risk {analysis.stampede_risk_pct:.0f}%) at '{area_label}'. "
                     f"Note: {note or flag_lbl}. Inspect area immediately."
                 ),
             )

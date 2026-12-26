@@ -3,7 +3,8 @@
 Design principles:
   - ZERO personal info required for citizens (no name, phone, role, camera form,
     zone picker, or technical jargon).
-  - Opens directly to a sleek Camera / Photo / Video interface with Zoom (1.0x-3.0x).
+  - Opens directly to a sleek Camera / Photo / Video interface (auto-enhances blurry
+    or low-resolution frames and shows full-frame Free Space % vs Stampede Risk %).
   - Reads the citizen's browser GPS automatically (`navigator.geolocation`) and
     checks registered event geofences in SQLite:
       * Registered event  -> Shows Event Name, Auto-Detected Zone, Crowd Density,
@@ -166,11 +167,34 @@ def _render_citizen_results(
         unsafe_allow_html=True,
     )
 
-    # 2. Clean 3-stat plain-English summary
-    m1, m2, m3 = st.columns(3)
+    # 2. Clean 4-stat plain-English summary (highlights FULL-FRAME Free Space %!)
+    free_int = int(round(analysis.free_area_pct))
+    occ_int = int(round(analysis.occupied_area_pct))
+    m1, m2, m3, m4 = st.columns(4)
     m1.markdown(kpi_card("People Seen", f"{analysis.peak_count}", "Humans only", "#00E5FF"), unsafe_allow_html=True)
-    m2.markdown(kpi_card("Crowd Feel", analysis.crowd_feel, f"{analysis.density_ppm2:.1f} per m²", col), unsafe_allow_html=True)
-    m3.markdown(kpi_card("Stampede Risk", f"{stampede_int}%", analysis.plain_risk_label, col), unsafe_allow_html=True)
+    m2.markdown(kpi_card("Free Space", f"{free_int}%", f"{occ_int}% occupied", "#10B981" if free_int >= 72 else ("#F59E0B" if free_int >= 55 else "#EF4444")), unsafe_allow_html=True)
+    m3.markdown(kpi_card("Crowd Feel", analysis.crowd_feel, "Full area view", col), unsafe_allow_html=True)
+    m4.markdown(kpi_card("Stampede Risk", f"{stampede_int}%", analysis.plain_risk_label, col), unsafe_allow_html=True)
+
+    # Stacked Free Space vs Crowd Occupied bar across the full frame
+    st.markdown(
+        f"""
+        <div style="background:#0F172A;border:1px solid #1E293B;border-radius:12px;padding:10px 14px;margin-top:8px;">
+          <div style="display:flex;justify-content:space-between;font-size:0.80rem;color:#CBD5E1;margin-bottom:5px;">
+            <span>👥 Crowd Occupied: <strong style="color:{col};">{occ_int}%</strong></span>
+            <span>🟢 Free Open Space: <strong style="color:#10B981;">{free_int}%</strong></span>
+          </div>
+          <div style="display:flex;height:11px;border-radius:999px;overflow:hidden;background:#1E293B;">
+            <div style="width:{max(2 if analysis.peak_count > 0 else 0, min(100, occ_int))}%;background:{col};"></div>
+            <div style="flex:1;background:rgba(16,185,129,0.55);"></div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if analysis.was_enhanced:
+        st.caption(f"✨ **Auto-enhanced blurry/low-res frame** for better accuracy ({_esc(analysis.enhanced_note)})")
 
     # 3. Event / Zone & Safer Exits — ONLY when inside a GPS-matched registered event!
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
@@ -222,18 +246,18 @@ def _render_citizen_results(
                         border-radius:12px;padding:10px 14px;margin-bottom:10px;font-size:0.86rem;color:#CBD5E1;">
               ℹ️ <strong>Unregistered Location:</strong> {_esc(gps_note)}<br>
               Zone maps and exit directions are shown automatically for registered events. For now, use the
-              <strong>Crowd Risk</strong> &amp; <strong>Stampede Risk ({stampede_int}%)</strong> above and stay near open spaces or visible exit signs.
+              <strong>Free Space ({free_int}%)</strong> &amp; <strong>Stampede Risk ({stampede_int}%)</strong> above and stay near open spaces or visible exit signs.
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    # 4. Annotated Photo (clean human boxes + heatmap, zero TV false positives)
+    # 4. Annotated Photo (full-frame free-space heatmap + crisp human boxes)
     st.image(
         cv2.cvtColor(analysis.annotated_bgr, cv2.COLOR_BGR2RGB),
         caption=(
-            f"Detected {analysis.peak_count} people"
-            + (f" • Zoom {analysis.zoom_level:.1f}×" if analysis.zoom_level > 1.02 else "")
+            f"Detected {analysis.peak_count} people • Free Space: {free_int}%"
+            + (" • Auto-enhanced sharpness" if analysis.was_enhanced else "")
             + (f" • Ignored {analysis.excluded_systems} screen(s)" if analysis.excluded_systems > 0 else "")
         ),
         width="stretch",
@@ -243,9 +267,10 @@ def _render_citizen_results(
         st.write(
             f"- **Detector engine:** `{analysis.detector_backend}`\n"
             f"- **Analysis speed:** `{analysis.latency_ms:.0f} ms` ({analysis.frames_analyzed} frame(s))\n"
-            f"- **Effective area:** `{analysis.est_area_m2:.1f} m²` | **Density:** `{analysis.density_ppm2:.2f} p/m²`\n"
-            f"- **Clustering pressure:** `{int(round(analysis.clustering_pressure * 100))}%`\n"
-            f"- **Screens/systems filtered out:** `{analysis.excluded_systems}`\n"
+            f"- **Full-frame coverage:** `{analysis.occupied_area_pct:.1f}%` occupied / `{analysis.free_area_pct:.1f}%` free\n"
+            f"- **Inferred density:** `{analysis.density_ppm2:.2f} p/m²` | **Clustering:** `{int(round(analysis.clustering_pressure * 100))}%`\n"
+            f"- **Sharpness (Laplacian):** `{analysis.blur_score_before:.0f}` → `{analysis.blur_score_after:.0f}` (`enhanced={analysis.was_enhanced}`)\n"
+            f"- **Head rescue triggered:** `{analysis.head_rescue_used}` | **Screens filtered:** `{analysis.excluded_systems}`\n"
             f"- **Privacy:** 100% anonymous — no name, no phone, no facial data stored."
         )
 
@@ -346,16 +371,13 @@ def render_mobile_field_tab(
                     sample_bgr = sf
                     st.caption("Sample real concourse crowd frame loaded.")
 
-        # Digital Zoom Feature (1.0x - 3.0x) with optional focus pan
-        with st.container(border=True):
-            zc1, zc2 = st.columns([2.0, 1.0])
-            zoom_val = zc1.slider("🔍 Zoom In on Distant Crowd", 1.0, 3.0, 1.0, 0.25, key="ce_zoom")
-            dense_heads = zc2.checkbox("Dense Crowd Mode", value=False, key="ce_dense_heads", help="Turn ON for packed outdoor crowds to count distant heads too. Default mode counts full people only (never TVs/monitors).")
-            pan_x, pan_y = 0.5, 0.5
-            if zoom_val > 1.02:
-                pc1, pc2 = st.columns(2)
-                pan_x = pc1.slider("Focus Left ↔ Right", 0.0, 1.0, 0.5, 0.05, key="ce_pan_x")
-                pan_y = pc2.slider("Focus Top ↕ Bottom", 0.0, 1.0, 0.5, 0.05, key="ce_pan_y")
+        # Clean accuracy option (Zoom removed — full-frame analysis with automatic blur enhancement is far more accurate!)
+        dense_heads = st.checkbox(
+            "Dense / Overhead Crowd Mode",
+            value=False,
+            key="ce_dense_heads",
+            help="Adds head detection for packed or overhead crowds. (Blurry/low-res photos and videos are automatically enhanced, and screens/TVs are filtered out automatically.)",
+        )
 
         analyze_clicked = st.button("🔍 Check Crowd Safety Now", type="primary", width="stretch", key="ce_analyze_btn")
 
@@ -368,28 +390,28 @@ def render_mobile_field_tab(
                     else:
                         img = _decode_bgr(cam_photo)
                         if img is not None:
-                            with st.spinner("Checking crowd density & stampede risk..."):
-                                result = analyzer.analyze_image(img, est_area_m2=25.0, area_label="Citizen's Eye", zoom=zoom_val, pan_x=pan_x, pan_y=pan_y, dense_head_assist=dense_heads)
+                            with st.spinner("Enhancing clarity & analyzing full-area crowd risk..."):
+                                result = analyzer.analyze_image(img, est_area_m2=25.0, area_label="Citizen's Eye", dense_head_assist=dense_heads)
                 elif cap_mode == "🖼️ Upload Photo":
                     if up_photo is None:
                         st.warning("Please upload a photo first.")
                     else:
                         img = _decode_bgr(up_photo)
                         if img is not None:
-                            with st.spinner("Checking crowd density & stampede risk..."):
-                                result = analyzer.analyze_image(img, est_area_m2=25.0, area_label="Citizen's Eye", zoom=zoom_val, pan_x=pan_x, pan_y=pan_y, dense_head_assist=dense_heads)
+                            with st.spinner("Enhancing clarity & analyzing full-area crowd risk..."):
+                                result = analyzer.analyze_image(img, est_area_m2=25.0, area_label="Citizen's Eye", dense_head_assist=dense_heads)
                 elif cap_mode == "🎥 Upload Video":
                     if up_video is None:
                         st.warning("Please upload a short video first.")
                     else:
                         tmp_v = UPLOADS_DIR / f"ce_{uuid.uuid4().hex[:6]}_{up_video.name}"
                         tmp_v.write_bytes(up_video.getvalue())
-                        with st.spinner("Scanning video frames for peak crowd risk..."):
-                            result = analyzer.analyze_video_file(tmp_v, est_area_m2=25.0, area_label="Citizen's Eye", max_samples=10, zoom=zoom_val, pan_x=pan_x, pan_y=pan_y, dense_head_assist=dense_heads)
+                        with st.spinner("Scanning video frames & computing free-area risk..."):
+                            result = analyzer.analyze_video_file(tmp_v, est_area_m2=25.0, area_label="Citizen's Eye", max_samples=12, dense_head_assist=dense_heads)
                         tmp_v.unlink(missing_ok=True)
                 elif sample_bgr is not None:
                     with st.spinner("Checking sample crowd frame..."):
-                        result = analyzer.analyze_image(sample_bgr, est_area_m2=25.0, area_label="Citizen's Eye", zoom=zoom_val, pan_x=pan_x, pan_y=pan_y, dense_head_assist=dense_heads)
+                        result = analyzer.analyze_image(sample_bgr, est_area_m2=25.0, area_label="Citizen's Eye", dense_head_assist=dense_heads)
             except Exception as exc:
                 st.error(f"Could not analyze media: {exc}")
 
