@@ -6,8 +6,8 @@ fixed CCTV.
 
 Privacy-by-design:
   - Uses strictly ANONYMOUS person detection (YOLOv8n when available locally,
-    OpenCV HOG multi-scale pedestrian detector + optional YuNet anonymous head
-    count fallback on slim Cloud Run containers).
+    OpenCV HOG multi-scale pedestrian detector or OpenCV 5 silhouette detector
+    on slim Cloud Run containers).
   - Zero facial embeddings or personal identities are computed or persisted.
   - High-risk / critical findings or flagged hazards (Blocked Exit, Medical Help,
     Unattended Item) can automatically alert that zone's assigned coordinators.
@@ -25,7 +25,7 @@ import uuid
 import cv2
 import numpy as np
 
-from config.settings import UPLOADS_DIR, YUNET_MODEL_PATH
+from config.settings import UPLOADS_DIR
 from core.database import CrowdDatabase
 from core.emergency_assistant import compute_safety_score
 
@@ -131,7 +131,7 @@ def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
 class MobileCrowdAnalyzer:
     """Fast anonymous person detector tuned for mobile camera photos & short video clips."""
 
-    def __init__(self, yunet_path: Path = YUNET_MODEL_PATH):
+    def __init__(self):
         self._hog = None
         if hasattr(cv2, "HOGDescriptor") and hasattr(cv2, "HOGDescriptor_getDefaultPeopleDetector"):
             try:
@@ -140,18 +140,8 @@ class MobileCrowdAnalyzer:
                 self._hog = hog
             except Exception:
                 self._hog = None
-        self._yunet_path = Path(yunet_path)
-        self._yunet = None
-        self._yunet_size = (0, 0)
         self._yolo = None
         self._yolo_checked = False
-
-        if self._yunet_path.exists():
-            try:
-                self._yunet = cv2.FaceDetectorYN.create(str(self._yunet_path), "", (640, 480), 0.50, 0.35, 5000)
-                self._yunet_size = (640, 480)
-            except Exception:
-                self._yunet = None
 
     def _try_load_yolo(self):
         if self._yolo_checked:
@@ -243,29 +233,8 @@ class MobileCrowdAnalyzer:
             body_boxes = self._detect_silhouettes_cv(frame_bgr)
             backend_parts.append("opencv_silhouette")
 
-        # Tier 2c: YuNet anonymous head/face count ONLY (never computes embeddings or identities)
-        head_boxes: list[tuple[int, int, int, int]] = []
-        if self._yunet is not None:
-            try:
-                if self._yunet_size != (w, h):
-                    self._yunet.setInputSize((w, h))
-                    self._yunet_size = (w, h)
-                _, faces = self._yunet.detect(frame_bgr)
-                if faces is not None:
-                    for f in faces:
-                        fx, fy, fw, fh = int(max(0, f[0])), int(max(0, f[1])), int(f[2]), int(f[3])
-                        fb = (fx, fy, min(w - 1, fx + fw), min(h - 1, fy + fh))
-                        cx, cy = (fb[0] + fb[2]) * 0.5, (fb[1] + fb[3]) * 0.5
-                        if not any(b[0] <= cx <= b[2] and b[1] <= cy <= b[3] for b in body_boxes):
-                            head_boxes.append(fb)
-                    if head_boxes:
-                        backend_parts.append("yunet_anon")
-            except Exception:
-                pass
-
-        combined = body_boxes + head_boxes
         backend = "+".join(backend_parts) if backend_parts else "opencv_silhouette_anon"
-        return combined, f"{backend}_anon" if not backend.endswith("_anon") else backend
+        return body_boxes, f"{backend}_anon" if not backend.endswith("_anon") else backend
 
     def _annotate(
         self,

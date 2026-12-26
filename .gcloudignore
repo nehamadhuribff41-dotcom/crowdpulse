@@ -17,12 +17,10 @@ coverage/
 *.d.ts
 *.tsbuildinfo
 
-# Never upload runtime databases, private coordinator state, face photos, or raw Kaggle data
+# Never upload runtime databases, private coordinator state, or raw Kaggle data
 data/*.db
 data/*.db-wal
 data/*.db-shm
-data/.biometric.key
-data/faces/
 data/uploads/
 data/real_cctv/
 data/kaggle/
@@ -36,7 +34,6 @@ scripts/make_updated_demo.py
 # Heavy PyTorch/YOLO weights excluded for Starter Tier --no-build
 *.pt
 data/models/crowdpulse_kaggle_yolov8n.pt
-data/models/face_recognition_sface_2021dec.onnx
 
 # Keep only the small Kaggle comparison JPEGs in data/outputs/
 data/outputs/*.mp4

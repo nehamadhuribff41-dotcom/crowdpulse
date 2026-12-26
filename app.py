@@ -37,9 +37,6 @@ from core.coordinators import CHANNELS, CoordinatorManager
 from core.database import CrowdDatabase
 from core.emergency_assistant import compute_safety_score
 from core.emergency_detector import EmergencyThresholds
-from core.face_engine import DEFAULT_COSINE_THRESHOLD, FaceRecognitionEngine
-from core.identity_manager import IdentityManager
-from core.identity_ui import render_identity_management_tab
 from core.mobile_field import MobileCrowdAnalyzer
 from core.mobile_ui import render_mobile_field_tab
 from core.people_counter import BidirectionalPeopleCounter, classify_density_level, encode_frames_h264
@@ -94,22 +91,6 @@ def get_db() -> CrowdDatabase:
 
 
 @st.cache_resource
-def get_face_engine(_db: CrowdDatabase) -> FaceRecognitionEngine:
-    return FaceRecognitionEngine(db=_db)
-
-
-import gc
-
-
-@st.cache_resource
-def get_identity_manager(_db: CrowdDatabase) -> IdentityManager:
-    mgr = IdentityManager(db=_db, auto_download_models=True)
-    mgr.seed_fictional_identities_if_empty()
-    gc.collect()
-    return mgr
-
-
-@st.cache_resource
 def get_mobile_analyzer() -> MobileCrowdAnalyzer:
     return MobileCrowdAnalyzer()
 
@@ -118,7 +99,7 @@ db = get_db()
 mobile_analyzer = get_mobile_analyzer()
 presets = get_venue_presets()
 
-# Ultra-light fast-path for mobile phones (?view=mobile): skips heavy SFace DNN + simulation startup
+# Ultra-light fast-path for mobile phones (?view=mobile): skips heavy simulation startup
 _mob_param = str(st.query_params.get("view", "")).lower()
 if _mob_param == "mobile":
     st.markdown(
@@ -137,9 +118,6 @@ if _mob_param == "mobile":
         session_id="mobile_field",
     )
     st.stop()
-
-face_engine = get_face_engine(db)
-id_mgr = get_identity_manager(db)
 
 
 # ---------------------------------------------------------------------------
@@ -442,12 +420,11 @@ render_hero(
 # ---------------------------------------------------------------------------
 # Main Tabs
 # ---------------------------------------------------------------------------
-tab_live, tab_mobile, tab_counter, tab_identity, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
+tab_live, tab_mobile, tab_counter, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
         "📡 Live Command Center",
         "📸 Mobile Field Camera",
-        "👥 Face & People Counter",
-        "🆔 Face Recognition & Identity Management",
+        "👥 Automatic People Counter",
         "🤖 Safety, Objects & AI Assistant",
         "📈 Predictive Risks & Alerts",
         "🧭 Smart Routing & Actions",
@@ -1781,12 +1758,12 @@ with tab_coord:
                     st.rerun()
 
 
-# =========================== TAB 7: FACE RECOGNITION & IN/OUT PEOPLE COUNTER ===========================
+# =========================== TAB 2: AUTOMATIC IN/OUT PEOPLE COUNTER ===========================
 with tab_counter:
-    st.subheader("AI Face Recognition & Automatic IN/OUT People Counting")
+    st.subheader("Automatic Anonymous IN/OUT People Counting")
     st.caption(
         "Real-time YOLOv8n + ByteTrack bi-directional tripwire counting (`Current Crowd = Total Entries − Total Exits`) "
-        "with privacy-preserving mode by default, optional face blur, and opt-in consent-based YuNet + SFace recognition."
+        "in 100% anonymous privacy-preserving mode — zero face detection or identity storage."
     )
 
     locs_df = db.list_locations()
@@ -1795,8 +1772,6 @@ with tab_counter:
     hourly_df = db.get_hourly_crossing_stats(days_back=2)
     daily_df = db.get_daily_crossing_stats(days_back=7)
     weekly_df = db.get_weekly_crossing_stats()
-    faces_df = db.list_registered_faces(only_consented_active=False)
-    sightings_df = db.get_face_sightings(limit=60)
 
     # Venue-wide IN/OUT totals across all monitored entry/exit gates
     agg_in = int(locs_df["total_in"].sum()) if not locs_df.empty else 0
@@ -1814,7 +1789,6 @@ with tab_counter:
         peak_hr_lbl = str(p_row["hour_label"])
         peak_hr_cnt = int(p_row["entries"])
 
-    consented_active = int(((faces_df["consent_given"] == 1) & (faces_df["active"] == 1)).sum()) if not faces_df.empty else 0
     online_cams = int((locs_df["camera_status"].isin(["ONLINE", "READY"])).sum()) if not locs_df.empty else 0
 
     # Emergency / Overcrowding Warning Banner
@@ -1856,18 +1830,18 @@ with tab_counter:
     pk5.markdown(kpi_card("Peak Hour", peak_hr_lbl, f"{peak_hr_cnt}/hr", "#8B5CF6"), unsafe_allow_html=True)
     pk6.markdown(
         kpi_card(
-            "Cams/Faces",
+            "Cameras",
             f"{online_cams}/{len(locs_df)}",
-            f"{consented_active} consented",
-            "#10B981" if face_engine.models_ready else "#F59E0B",
+            "Anonymous mode",
+            "#10B981" if online_cams > 0 else "#F59E0B",
         ),
         unsafe_allow_html=True,
     )
 
     st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
 
-    # Real-Time Camera / Video Counting & Face Analysis Panel
-    st.markdown("### 🎥 Real-Time Camera / Video Counting & Face Analysis")
+    # Real-Time Camera / Video Counting Panel
+    st.markdown("### 🎥 Real-Time Camera / Video People Counting")
     vc_cfg, vc_view = st.columns([1.05, 1.55])
     with vc_cfg:
         loc_ids = locs_df["location_id"].tolist() if not locs_df.empty else []
@@ -1943,33 +1917,12 @@ with tab_counter:
             key=f"cnt_max_cap_{sel_lid}",
         )
 
-        # Privacy-Preserving Controls (Default ON!)
-        st.markdown("**Privacy & Recognition Mode**")
-        pc1, pc2 = st.columns(2)
-        run_face_det = pc1.checkbox("Detect Faces (YuNet)", value=True, key="cnt_face_det")
-        blur_faces = pc2.checkbox("Blur Faces (Privacy)", value=True, key="cnt_blur")
-        consent_rec = st.checkbox(
-            "Consent Face Recognition (Opt-In)",
-            value=False,
-            help="Privacy-preserving anonymous counting is enabled by default. Enable only when recognizing registered, explicitly consenting individuals.",
-            key="cnt_consent_rec",
-        )
-        sim_thresh = st.slider(
-            "Face Match Threshold (Cosine)",
-            0.28,
-            0.60,
-            float(DEFAULT_COSINE_THRESHOLD),
-            0.01,
-            disabled=not consent_rec,
-            key="cnt_sim_th",
-        )
-
         fc_a, fc_b, fc_c = st.columns(3)
         cnt_skip = fc_a.selectbox("Frame Skip", [1, 2, 3, 5], index=1, key="cnt_skip")
         cnt_max_f = fc_b.selectbox("Max Frames", [40, 80, 120, 200], index=1, key="cnt_maxf")
         cnt_notify = fc_c.checkbox("Alert", value=True, key="cnt_notify", help="Push automatic capacity alerts to assigned zone coordinators.")
 
-        run_cnt_btn = st.button("▶ Run Counting & Face Analysis", type="primary", width="stretch", key="cnt_run_btn")
+        run_cnt_btn = st.button("▶ Run People Counting", type="primary", width="stretch", key="cnt_run_btn")
 
     with vc_view:
         if st.session_state.get("cnt_last_summary"):
@@ -1979,11 +1932,11 @@ with tab_counter:
         if st.session_state.get("cnt_last_annotated") is not None:
             live_frame_ph.image(
                 st.session_state["cnt_last_annotated"],
-                caption="Last Processed Gate Frame (YOLOv8n + ByteTrack + YuNet/SFace)",
+                caption="Last Processed Gate Frame (YOLOv8n + ByteTrack Anonymous Counting)",
                 width="stretch",
             )
         else:
-            live_frame_ph.info("Configure a gate source on the left and click **▶ Run Counting & Face Analysis** to stream real-time IN/OUT counting and multi-face detection.")
+            live_frame_ph.info("Configure a gate source on the left and click **▶ Run People Counting** to stream real-time anonymous IN/OUT counting.")
 
         if st.session_state.get("cnt_export_mp4") and Path(st.session_state["cnt_export_mp4"]).exists():
             ep = Path(st.session_state["cnt_export_mp4"])
@@ -2019,9 +1972,6 @@ with tab_counter:
                     invert_direction=invert_dir,
                     baseline_occupancy=int(sel_loc["baseline_occupancy"]),
                 )
-                face_engine.cosine_threshold = float(sim_thresh)
-                face_engine.reload_gallery()
-                face_engine.reset_session()
                 counter = BidirectionalPeopleCounter(
                     location_id=sel_lid,
                     location_name=sel_loc["name"],
@@ -2032,13 +1982,12 @@ with tab_counter:
                     invert_direction=invert_dir,
                     baseline_occupancy=int(sel_loc["baseline_occupancy"]),
                     db=db,
-                    face_engine=face_engine,
                     coordinator_mgr=pipeline.coordinators,
                     notify_coordinators=cnt_notify,
                 )
                 run_sid = f"cnt_{uuid.uuid4().hex[:7]}"
                 src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-                prog = st.progress(0.0, text="Running YOLOv8n + ByteTrack + YuNet face pipeline...")
+                prog = st.progress(0.0, text="Running YOLOv8n + ByteTrack anonymous counting pipeline...")
                 exported_frames: list[np.ndarray] = []
                 processed = 0
                 raw_idx = 0
@@ -2055,9 +2004,6 @@ with tab_counter:
                         frame,
                         session_id=run_sid,
                         elapsed_sec=t_sec,
-                        recognition_enabled=consent_rec,
-                        blur_faces=(blur_faces and not consent_rec),
-                        run_face_detection=run_face_det,
                         imgsz=640,
                         log_to_db=True,
                     )
@@ -2072,13 +2018,12 @@ with tab_counter:
                         )
                         live_metrics_ph.markdown(
                             f"**Live Tally:** `IN: {cf.total_in}` &nbsp;|&nbsp; `OUT: {cf.total_out}` &nbsp;|&nbsp; "
-                            f"`Current Crowd: {cf.current_crowd}` &nbsp;|&nbsp; `Occupancy: {cf.occupancy_pct:.0f}% ({cf.density_level})` &nbsp;|&nbsp; "
-                            f"`Unique Faces: {cf.unique_faces}` &nbsp;|&nbsp; `Recognized: {cf.unique_recognized}`"
+                            f"`Current Crowd: {cf.current_crowd}` &nbsp;|&nbsp; `Occupancy: {cf.occupancy_pct:.0f}% ({cf.density_level})`"
                         )
                     if cf.capacity_alert_triggered:
                         st.toast(cf.capacity_alert_triggered)
                     processed += 1
-                    prog.progress(processed / float(cnt_max_f), text=f"Frame {processed}/{cnt_max_f} • IN {cf.total_in} | OUT {cf.total_out} | Faces {cf.unique_faces}")
+                    prog.progress(processed / float(cnt_max_f), text=f"Frame {processed}/{cnt_max_f} • IN {cf.total_in} | OUT {cf.total_out} | Active {cf.active_people}")
 
                 cap.release()
                 prog.empty()
@@ -2091,8 +2036,7 @@ with tab_counter:
                     st.session_state["cnt_last_summary"] = (
                         f"Finished **{processed} frames** on `{sel_loc['name']}` — "
                         f"IN: **{last_cf.total_in}**, OUT: **{last_cf.total_out}**, "
-                        f"Current Crowd: **{last_cf.current_crowd}/{last_cf.max_capacity}** (`{last_cf.density_level}`), "
-                        f"Unique Faces: **{last_cf.unique_faces}** (Recognized: **{last_cf.unique_recognized}**)."
+                        f"Current Crowd: **{last_cf.current_crowd}/{last_cf.max_capacity}** (`{last_cf.density_level}`)."
                     )
                 st.rerun()
 
@@ -2188,74 +2132,6 @@ with tab_counter:
 
     st.markdown("---")
 
-    # Consent-Based Face Registry & Sightings
-    st.markdown("### 🧑‍💼 Consent-Based Face Registry (Privacy-Preserving Opt-In)")
-    st.caption(
-        "Anonymous people counting is always the default. Only individuals who provide **explicit consent** may be enrolled below; "
-        "revoking consent deletes both their embedding and sighting history immediately."
-    )
-    fr_col, fs_col = st.columns([1.05, 1.35])
-    with fr_col:
-        with st.form("enroll_face_form", clear_on_submit=True):
-            rf_name = st.text_input("Full Name", placeholder="e.g. Neha Sharma")
-            rf_c1, rf_c2 = st.columns(2)
-            rf_role = rf_c1.selectbox("Role", ["Zone Coordinator", "Staff / Security", "Medical Team", "Event Lead", "Authorized VIP"])
-            rf_dept = rf_c2.text_input("Department", value="Crowd Operations")
-            rf_photo = st.file_uploader("Upload Front-Facing Photo (.jpg, .png, .webp)", type=["jpg", "jpeg", "png", "webp"])
-            rf_note = st.text_input("Consent Record Reference", placeholder="e.g. Signed opt-in form #104")
-            rf_consent = st.checkbox("✅ I confirm explicit written/digital consent was obtained from this individual.", value=False)
-            if st.form_submit_button("🛡️ Enroll Consented Face", type="primary", width="stretch"):
-                if rf_photo is None:
-                    st.error("Please upload a clear front-facing photo.")
-                else:
-                    file_bytes = np.asarray(bytearray(rf_photo.read()), dtype=np.uint8)
-                    img_bgr = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-                    res_en = face_engine.enroll_face_from_image(
-                        image_bgr=img_bgr,
-                        full_name=rf_name,
-                        role=rf_role,
-                        department=rf_dept,
-                        consent_confirmed=rf_consent,
-                        consent_note=rf_note,
-                    )
-                    if res_en["ok"]:
-                        st.success(f"Enrolled **{res_en['full_name']}** (`{res_en['face_id']}`) — 128-D SFace embedding saved.")
-                        st.rerun()
-                    else:
-                        st.error(res_en["error"])
-
-    with fs_col:
-        st.markdown(f"**Registered Consented Individuals ({len(faces_df)})**")
-        if faces_df.empty:
-            st.info("No individuals enrolled yet. CrowdPulse is operating in **100% anonymous privacy-preserving counting mode**.")
-        else:
-            for _, frow in faces_df.iterrows():
-                is_act = bool(frow["active"])
-                fc1, fc2, fc3 = st.columns([0.55, 2.3, 1.15])
-                if frow["preview_path"] and Path(frow["preview_path"]).exists():
-                    fc1.image(str(frow["preview_path"]), width=52)
-                fc2.markdown(
-                    f"**{frow['full_name']}** (`{frow['face_id']}`)  \n"
-                    f"<span style='font-size:0.78rem;color:#94A3B8;'>{frow['role']} · {frow['department']} · Consent: {str(frow['consent_date'])[:10]} · {'ACTIVE' if is_act else 'PAUSED'}</span>",
-                    unsafe_allow_html=True,
-                )
-                if fc3.button("Pause" if is_act else "Resume", key=f"ftog_{frow['face_id']}", width="stretch"):
-                    db.set_face_active(frow["face_id"], not is_act)
-                    face_engine.reload_gallery()
-                    st.rerun()
-                if fc3.button("Revoke & Delete", key=f"fdel_{frow['face_id']}", width="stretch"):
-                    prev_p = db.delete_registered_face(frow["face_id"])
-                    if prev_p and Path(prev_p).exists():
-                        Path(prev_p).unlink(missing_ok=True)
-                    face_engine.reload_gallery()
-                    st.rerun()
-
-        if not sightings_df.empty:
-            st.markdown("**Deduplicated Face Sightings Log**")
-            st.dataframe(sightings_df[["seen_ts", "location_id", "full_name", "is_recognized", "similarity"]].head(20), width="stretch", hide_index=True)
-
-    st.markdown("---")
-
     # Real-Time Capacity Safety Alerts Log
     ca_h1, ca_h2 = st.columns([3.0, 1.0])
     ca_h1.markdown(f"### 🚨 Capacity Safety Alerts ({len(unacked_cap_df)} active)")
@@ -2285,12 +2161,7 @@ with tab_counter:
             )
 
 
-# =========================== TAB 8: FACE RECOGNITION & IDENTITY MANAGEMENT ===========================
-with tab_identity:
-    render_identity_management_tab(db, id_mgr, last_res)
-
-
-# =========================== TAB 9: SAFETY, OBJECTS & AI ASSISTANT ===========================
+# =========================== TAB 4: SAFETY, OBJECTS & AI ASSISTANT ===========================
 with tab_safety:
     render_safety_hub_tab(
         db=db,

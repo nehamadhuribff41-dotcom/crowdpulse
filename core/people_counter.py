@@ -12,7 +12,6 @@ import numpy as np
 from config.settings import FRAME_HEIGHT, FRAME_WIDTH, YOLO_MODEL_NAME
 from core.coordinators import CoordinatorManager
 from core.database import CrowdDatabase
-from core.face_engine import DetectedFace, FaceRecognitionEngine
 
 
 def classify_density_level(occupancy_pct: float, warn_pct: float = 40.0, high_pct: float = 70.0, crit_pct: float = 90.0) -> tuple[str, str]:
@@ -46,9 +45,6 @@ class CounterFrameResult:
     density_level: str
     density_color: str
     new_crossings: list[CrossingEvent] = field(default_factory=list)
-    faces: list[DetectedFace] = field(default_factory=list)
-    unique_faces: int = 0
-    unique_recognized: int = 0
     capacity_alert_triggered: Optional[str] = None
 
 
@@ -69,7 +65,6 @@ class BidirectionalPeopleCounter:
         model_name: str = YOLO_MODEL_NAME,
         conf_threshold: float = 0.25,
         db: Optional[CrowdDatabase] = None,
-        face_engine: Optional[FaceRecognitionEngine] = None,
         coordinator_mgr: Optional[CoordinatorManager] = None,
         notify_coordinators: bool = True,
         warn_pct: float = 40.0,
@@ -88,7 +83,6 @@ class BidirectionalPeopleCounter:
         self.model_name = model_name
         self.conf_threshold = conf_threshold
         self.db = db
-        self.face_engine = face_engine
         self.coordinator_mgr = coordinator_mgr
         self.notify_coordinators = notify_coordinators
         self.warn_pct = warn_pct
@@ -137,8 +131,6 @@ class BidirectionalPeopleCounter:
         self.total_in = 0
         self.total_out = 0
         self.crossings_log.clear()
-        if self.face_engine is not None:
-            self.face_engine.reset_session()
 
     def _signed_side(self, cx: float, cy: float, w: int, h: int) -> int:
         if self.line_orientation == "vertical":
@@ -289,9 +281,6 @@ class BidirectionalPeopleCounter:
         frame_bgr: np.ndarray,
         session_id: str,
         elapsed_sec: float,
-        recognition_enabled: bool = False,
-        blur_faces: bool = False,
-        run_face_detection: bool = True,
         imgsz: int = 640,
         log_to_db: bool = True,
     ) -> CounterFrameResult:
@@ -301,7 +290,7 @@ class BidirectionalPeopleCounter:
             frame = frame_bgr.copy()
         h, w = frame.shape[:2]
 
-        # 1. YOLOv8n + ByteTrack person tracking (graceful OpenCV MOG2 fallback when ultralytics/PyTorch is absent)
+        # 1. YOLOv8n + ByteTrack anonymous person tracking (graceful OpenCV MOG2 fallback when ultralytics/PyTorch is absent)
         tracks: list[tuple[int, tuple[int, int, int, int], float]] = []
         model = self._ensure_model()
         if model is not None:
@@ -343,40 +332,15 @@ class BidirectionalPeopleCounter:
             for tp in self._centroid_tracker.update(dets, timestamp=elapsed_sec):
                 tracks.append((tp.track_id, tp.bbox, tp.confidence))
 
-        # 2. Optional simultaneous multi-face detection & consent-based recognition
-        faces: list[DetectedFace] = []
-        face_label_map: dict[int, str] = {}
-        if run_face_detection and self.face_engine is not None and self.face_engine.models_ready:
-            faces = self.face_engine.process_frame(
-                frame,
-                session_id=session_id,
-                location_id=self.location_id,
-                elapsed_sec=elapsed_sec,
-                recognition_enabled=recognition_enabled,
-                blur_faces=blur_faces,
-                log_to_db=log_to_db,
-            )
-            # Associate recognized faces with enclosing person track boxes
-            for fc in faces:
-                if fc.is_recognized:
-                    fx = fc.bbox[0] + fc.bbox[2] * 0.5
-                    fy = fc.bbox[1] + fc.bbox[3] * 0.5
-                    for tid, (x1, y1, x2, y2), _ in tracks:
-                        if x1 <= fx <= x2 and y1 <= fy <= y2:
-                            face_label_map[tid] = fc.full_name
-                            break
-
-        # 3. Update bi-directional IN/OUT tripwire counters
-        new_crossings = self.update_tracks(tracks, w, h, session_id, elapsed_sec, face_label_map, log_to_db=log_to_db)
+        # 2. Update bi-directional IN/OUT tripwire counters
+        new_crossings = self.update_tracks(tracks, w, h, session_id, elapsed_sec, None, log_to_db=log_to_db)
 
         occ_pct = round((self.current_crowd / float(self.max_capacity)) * 100.0, 1)
         density_lvl, density_col = classify_density_level(occ_pct, self.warn_pct, self.high_pct, self.crit_pct)
         cap_alert = self._check_capacity_alert(session_id, occ_pct, density_lvl) if log_to_db else None
 
-        # 4. Annotate frame cleanly
+        # 3. Annotate frame cleanly
         out = frame
-        if faces:
-            out = FaceRecognitionEngine.draw_faces(out, faces, blur_faces=blur_faces, recognition_enabled=recognition_enabled)
 
         # Draw tripwire line with flash feedback
         line_col = (255, 229, 0)
@@ -406,19 +370,16 @@ class BidirectionalPeopleCounter:
                 arr = np.array(pts[-12:], dtype=np.int32).reshape((-1, 1, 2))
                 cv2.polylines(out, [arr], False, col, 2, cv2.LINE_AA)
             cv2.rectangle(out, (x1, y1), (x2, y2), col, 2)
-            tag = face_label_map.get(tid, f"#{tid}")
-            cv2.putText(out, tag, (x1, max(14, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
+            cv2.putText(out, f"#{tid}", (x1, max(14, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
 
         # Bottom telemetry bar
         bar = out.copy()
         cv2.rectangle(bar, (0, h - 32), (w, h), (8, 12, 22), -1)
         out = cv2.addWeighted(bar, 0.84, out, 0.16, 0)
-        mode_tag = "CONSENT-REC" if recognition_enabled else ("PRIVACY-BLUR" if blur_faces else "PRIVACY-COUNT")
         hud = (
-            f"GATE: {self.location_name.upper()} [{mode_tag}] | "
+            f"GATE: {self.location_name.upper()} [ANONYMOUS-COUNT] | "
             f"IN: {self.total_in} | OUT: {self.total_out} | "
-            f"CURRENT: {self.current_crowd}/{self.max_capacity} ({occ_pct:.0f}% {density_lvl}) | "
-            f"FACES: {len(faces)}"
+            f"CURRENT: {self.current_crowd}/{self.max_capacity} ({occ_pct:.0f}% {density_lvl})"
         )
         hud_bgr = (68, 68, 239) if density_lvl == "CRITICAL" else ((22, 115, 249) if density_lvl == "HIGH" else ((11, 158, 245) if density_lvl == "MEDIUM" else (129, 185, 16)))
         cv2.putText(out, hud, (12, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.47, hud_bgr, 1, cv2.LINE_AA)
@@ -434,9 +395,6 @@ class BidirectionalPeopleCounter:
             density_level=density_lvl,
             density_color=density_col,
             new_crossings=new_crossings,
-            faces=faces,
-            unique_faces=self.face_engine.unique_faces_count if self.face_engine else 0,
-            unique_recognized=len(self.face_engine.unique_recognized_ids) if self.face_engine else 0,
             capacity_alert_triggered=cap_alert,
         )
 

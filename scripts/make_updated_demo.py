@@ -4,7 +4,7 @@
 Scenes (~28s @ 15 fps, 1280x720, H.264 yuv420p +faststart):
   1. Title Card — System overview & verified Kaggle metrics
   2. Real Moving Concourse CCTV — CrowdPulsePipeline (YOLOv8n+ByteTrack, Heatmap, Zone Risk, Alerts)
-  3. Real Moving Street CCTV — BidirectionalPeopleCounter (IN/OUT tripwire + YuNet blurred faces)
+  3. Real Moving Street CCTV — BidirectionalPeopleCounter (Anonymous IN/OUT tripwire)
   4. Real Moving Kaggle Mall CCTV — Live Ridge Calibrator vs Raw YOLOv8n vs Ground Truth
   5. Kaggle Public Transport Crowd — Fine-Tuned YOLOv8n Head Detector before/after
   6. Outro Card — 7 Tabs, quick-start commands & GitHub repo
@@ -35,7 +35,6 @@ from config.settings import (
     YOLO_MODEL_NAME,
 )
 from config.venues import get_venue_presets
-from core.face_engine import FaceRecognitionEngine
 from core.people_counter import BidirectionalPeopleCounter, encode_frames_h264
 from core.video_pipeline import CrowdPulsePipeline
 
@@ -209,9 +208,8 @@ def _scene_concourse_intelligence(n_frames: int = 90) -> list[np.ndarray]:
 
 
 def _scene_street_counter_faces(n_frames: int = 90) -> list[np.ndarray]:
-    print("[Demo] Scene 3: Real Street CCTV — Bi-Directional IN/OUT + Privacy Face Blur...")
+    print("[Demo] Scene 3: Real Street CCTV — Anonymous Bi-Directional IN/OUT Counting...")
     cap = cv2.VideoCapture(str(SAMPLES_DIR / "real_street_cctv.mp4"))
-    face_eng = FaceRecognitionEngine(db=None)
     counter = BidirectionalPeopleCounter(
         location_id="LOC-G3",
         location_name="West Street Gate",
@@ -222,7 +220,6 @@ def _scene_street_counter_faces(n_frames: int = 90) -> list[np.ndarray]:
         baseline_occupancy=8,
         model_name=YOLO_MODEL_NAME,
         conf_threshold=0.25,
-        face_engine=face_eng,
         db=None,
         notify_coordinators=False,
     )
@@ -243,9 +240,6 @@ def _scene_street_counter_faces(n_frames: int = 90) -> list[np.ndarray]:
             raw,
             session_id="updated_demo_cnt",
             elapsed_sec=len(frames) / FPS,
-            recognition_enabled=False,
-            blur_faces=True,
-            run_face_detection=True,
             imgsz=640,
             log_to_db=False,
         )
@@ -262,14 +256,14 @@ def _scene_street_counter_faces(n_frames: int = 90) -> list[np.ndarray]:
         cv2.putText(canvas, f"NOW: {res.current_crowd}/{counter.max_capacity}", (sx + 266, sy + 34), cv2.FONT_HERSHEY_SIMPLEX, 0.72, CYAN, 2, cv2.LINE_AA)
         cv2.putText(canvas, f"{res.density_level}", (sx + 450, sy + 33), cv2.FONT_HERSHEY_SIMPLEX, 0.62, TEXT, 2, cv2.LINE_AA)
 
-        right = f"Faces Blurred: {len(res.faces)} (Uniq: {res.unique_faces})  |  Occ: {res.occupancy_pct:.0f}%"
+        right = f"Active Tracked: {res.active_people}  |  Occ: {res.occupancy_pct:.0f}%"
         _draw_chrome(
             canvas,
             "CAM-02 GATE",
             CYAN,
-            "Automatic IN/OUT People Counter & Privacy-First Face Blur",
+            "Automatic Anonymous IN/OUT People Counter",
             right,
-            "Scene 3/6  ·  Current = Baseline + IN - OUT  ·  Zero Duplicate Counts  ·  YuNet Anonymous Face Blur",
+            "Scene 3/6  ·  Current = Baseline + IN - OUT  ·  Zero Duplicate Counts  ·  Anonymous Tracking",
             (135 + len(frames)) / 420.0,
         )
         frames.append(canvas)
@@ -465,7 +459,7 @@ def _make_outro_frames(n_frames: int = 45) -> list[np.ndarray]:
     cv2.putText(base, "CrowdPulse — 7 Interactive Tabs", (80, 240), cv2.FONT_HERSHEY_SIMPLEX, 1.55, TEXT, 3, cv2.LINE_AA)
     tabs = [
         "1. Live Command Center   ·   Real-time YOLO + ByteTrack + KDE Heatmap",
-        "2. Face & People Counter ·   IN/OUT Tripwire + Consent SFace + Peak Hours",
+        "2. Auto People Counter   ·   Anonymous IN/OUT Tripwire + Peak Hours",
         "3. Predictive Risks      ·   T+30s..300s Ridge Forecasts & HTML Reports",
         "4. Smart Routing         ·   NetworkX Risk-Weighted Dijkstra Diversion",
         "5. Zone Coordinators     ·   2-8 Devices / Zone · ntfy Push & ALL CLEAR",
