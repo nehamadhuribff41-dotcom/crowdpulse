@@ -1,9 +1,9 @@
 """Grounded AI Emergency Assistant for CrowdPulse.
 
 Answers operational questions strictly from live CrowdPulse telemetry, SQLite
-records, predictive forecasts, evacuation routing, abandoned-object alerts,
-and camera health events. Never hallucinates numbers and always labels data
-provenance as [LIVE DATA], [SIMULATED / DEMO MODE], or [OFFLINE].
+records, predictive forecasts, evacuation routing, and camera health events.
+Never hallucinates numbers and always labels data provenance as [LIVE DATA],
+[SIMULATED / DEMO MODE], or [OFFLINE].
 """
 
 from __future__ import annotations
@@ -56,7 +56,6 @@ class AIEmergencyAssistant:
         evac_plan: Optional[list[dict[str, Any]]] = None,
         locations_df: Optional[pd.DataFrame] = None,
         active_incidents_df: Optional[pd.DataFrame] = None,
-        abandoned_df: Optional[pd.DataFrame] = None,
         camera_health_df: Optional[pd.DataFrame] = None,
         overall_risk: float = 0.0,
         data_mode: str = "DEMO_MODE",
@@ -88,9 +87,6 @@ class AIEmergencyAssistant:
         best_exit = min(open_exits, key=lambda e: e.get("density_ppm2", 999.0)) if open_exits else None
 
         active_em_n = len(active_incidents_df) if (active_incidents_df is not None and not active_incidents_df.empty) else 0
-        pend_obj_n = 0
-        if abandoned_df is not None and not abandoned_df.empty:
-            pend_obj_n = int((abandoned_df["status"] == "PENDING_REVIEW").sum())
         cam_off_n = 0
         if camera_health_df is not None and not camera_health_df.empty:
             cam_off_n = int(((camera_health_df["status"] == "OFFLINE") & (camera_health_df["resolved"] == 0)).sum())
@@ -205,11 +201,10 @@ class AIEmergencyAssistant:
                 severity=sev,
             )
 
-        if any(k in q for k in ("incident", "alert", "unattended", "abandoned", "bag", "camera", "offline", "disconnect")):
-            sources.extend(["emergency_incidents", "abandoned_object_alerts", "camera_health_events"])
+        if any(k in q for k in ("incident", "alert", "camera", "offline", "disconnect")):
+            sources.extend(["emergency_incidents", "camera_health_events"])
             lines = [
                 f"- **Active Emergency Incidents:** {active_em_n}",
-                f"- **Pending Unattended Object Reviews:** {pend_obj_n} *(human verification required; never auto-labeled dangerous)*",
                 f"- **Unresolved Offline Cameras:** {cam_off_n}",
             ]
             if active_incidents_df is not None and not active_incidents_df.empty:
@@ -217,7 +212,7 @@ class AIEmergencyAssistant:
                 lines.append("\n**Latest Active Emergency Incidents:**")
                 for _, r in top_inc.iterrows():
                     lines.append(f"- `{r['incident_type']}` at **{r['zone_name']} ({r['zone_id']})** — Severity **{r['severity']}** (Risk {float(r['risk_score']):.0f})")
-            sev = "CRITICAL" if (active_em_n > 0 or cam_off_n > 0) else ("WARNING" if pend_obj_n > 0 else "INFO")
+            sev = "CRITICAL" if (active_em_n > 0 or cam_off_n > 0) else "INFO"
             return AssistantReply(
                 q_raw,
                 f"{prov_badge} **Active Safety & Incident Summary:**\n\n" + "\n".join(lines),
@@ -247,7 +242,7 @@ class AIEmergencyAssistant:
                     f"1. **Throttle inflow** to highest-risk zone **{focus.zone_name if focus else 'N/A'}** "
                     f"({focus.risk_score:.0f}/100).\n"
                     f"2. **Deploy personnel** along alternate open exit **{best_exit['exit_name'] if best_exit else 'N/A'}**.\n"
-                    f"3. **Monitor unattended items ({pend_obj_n}) & offline cameras ({cam_off_n})** prior to opening overflow lanes.\n\n"
+                    f"3. **Check offline cameras ({cam_off_n})** prior to opening overflow lanes.\n\n"
                     f"**Priority Zone Routes:**\n{plan_lines}"
                 ),
                 prov,
@@ -264,7 +259,7 @@ class AIEmergencyAssistant:
                 f"- **Current Occupancy:** **{total_zone_crowd} people** | Gate IN/OUT: **{gate_in} / {gate_out}**\n"
                 f"- **Highest Density Zone:** **{highest_z.zone_name} ({highest_z.zone_id})** at **{highest_z.density_ppm2:.2f} p/m²**\n"
                 f"- **Lowest Congestion Exit:** **{best_exit['exit_name']} ({best_exit['exit_id']})** at **{best_exit['density_ppm2']:.2f} p/m²**\n"
-                f"- **Active Incidents / Pending Items / Offline Cams:** **{active_em_n} / {pend_obj_n} / {cam_off_n}**\n\n"
+                f"- **Active Incidents / Offline Cams:** **{active_em_n} / {cam_off_n}**\n\n"
                 f"*Ask about highest density, occupancy, safest exit, capacity warnings, +15/+30/+60m forecast, incidents, or evacuation strategy.*"
             ),
             prov,

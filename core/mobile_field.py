@@ -40,7 +40,6 @@ RISK_FLAGS = {
     "NONE": "Normal Crowd",
     "OVERCROWDED": "Overcrowded Area",
     "BLOCKED_EXIT": "Blocked / Congested Exit",
-    "UNATTENDED_ITEM": "Unattended Item (Review)",
     "MEDICAL_HELP": "Medical Help Needed",
 }
 
@@ -755,8 +754,6 @@ class MobileCrowdAnalyzer:
             stampede_pct = max(stampede_pct, 80.0)
         elif risk_flag == "OVERCROWDED":
             stampede_pct = max(stampede_pct, 68.0)
-        elif risk_flag == "UNATTENDED_ITEM":
-            stampede_pct = max(stampede_pct, 48.0)
 
         risk = round(stampede_pct, 1)
         s_score, s_lbl, _ = compute_safety_score(risk)
@@ -966,7 +963,7 @@ def submit_blind_spot_report(
     """Persist report to SQLite and automatically escalate HIGH/CRITICAL or hazard reports to zone coordinators."""
     thumb_path = save_mobile_thumbnail(analysis.annotated_bgr, prefix=cam_id.replace(" ", "_")) if save_thumb else ""
     now_iso = datetime.now(timezone.utc).isoformat()
-    needs_alert = bool(analysis.risk_score >= 60.0 or risk_flag in {"OVERCROWDED", "BLOCKED_EXIT", "MEDICAL_HELP", "UNATTENDED_ITEM"})
+    needs_alert = bool(analysis.risk_score >= 60.0 or risk_flag in {"OVERCROWDED", "BLOCKED_EXIT", "MEDICAL_HELP"})
     dispatches = 0
 
     if needs_alert and coord_mgr is not None:

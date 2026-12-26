@@ -497,32 +497,49 @@ def test_evacuation_assistant_and_pdf_reports(tmp_path: Path) -> None:
     assert exec_pdf.startswith(b"%PDF-") and len(exec_pdf) > 1500
 
 
-def test_abandoned_object_detector_and_human_review(tmp_path: Path) -> None:
-    from core.abandoned_object import run_abandoned_bag_simulation
+def test_abandoned_removed_and_zone_history_window(tmp_path: Path) -> None:
+    import sqlite3
+    from datetime import datetime, timezone
 
-    db = CrowdDatabase(db_path=tmp_path / "ab.db")
-    results, alerts = run_abandoned_bag_simulation(
-        db=db,
-        camera_id="CAM-GATE-N",
-        zone_id="Z1",
-        dwell_threshold_sec=10.0,
-        owner_radius_px=95.0,
-        log_to_db=True,
-    )
-    assert len(results) == 18
-    assert len(alerts) == 1
-    alert = alerts[0]
-    assert alert["status"] == "PENDING_REVIEW"
-    assert "dangerous" not in alert["review_note"].lower()
-    assert alert["object_category"] == "Backpack"
+    from core.service_api import build_status_payload
+    from core.ui_helpers import plot_spatial_heatmap
+    from config.venues import get_venue_presets
 
-    # Security staff review transitions: VERIFIED -> RESOLVED / FALSE_POSITIVE
-    aid = int(alert["alert_id"])
-    db.update_abandoned_object_status(aid, "VERIFIED", review_note="Guard dispatched to check backpack")
-    df_v = db.get_abandoned_object_alerts(status="VERIFIED")
-    assert len(df_v) == 1
-    db.update_abandoned_object_status(aid, "FALSE_POSITIVE", review_note="Owner returned immediately")
-    assert len(db.get_abandoned_object_alerts(status="FALSE_POSITIVE")) == 1
+    db_file = tmp_path / "clean.db"
+    # Pre-create legacy table to verify startup migration drops it automatically
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("CREATE TABLE abandoned_object_alerts (alert_id INTEGER PRIMARY KEY)")
+    db = CrowdDatabase(db_path=db_file)
+    with sqlite3.connect(db_file) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "abandoned_object_alerts" not in tables
+    assert not hasattr(db, "get_abandoned_object_alerts")
+
+    payload = build_status_payload(db, data_mode="DEMO_MODE")
+    assert "pending_unattended_objects" not in payload["alerts"]
+
+    # Insert sample zone metrics and verify time-window + zone filtering
+    db.create_session("s_win", "Test", "sim", "festival_plaza", "sim", "sim_gt")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            """INSERT INTO zone_metrics
+               (session_id, ts_iso, elapsed_sec, zone_id, zone_name, count, density_ppm2,
+                risk_score, risk_level, crowd_pressure, mean_speed_mps, direction_entropy,
+                anomaly_score, behavior_tag)
+               VALUES (?, ?, 1.0, 'Z1', 'Main Gate North', 20, 2.1, 64.0, 'WARNING', 3.0, 1.1, 0.5, 0.2, 'NORMAL'),
+                      (?, ?, 1.0, 'Z4', 'West Bypass', 10, 0.9, 24.0, 'SAFE', 1.0, 1.3, 0.3, 0.1, 'NORMAL')""",
+            ("s_win", now_iso, "s_win", now_iso),
+        )
+    df_z1 = db.get_zone_history_window(zone_ids=["Z1"], hours_back=1.0)
+    assert len(df_z1) == 1 and df_z1.iloc[0]["zone_id"] == "Z1"
+    df_all = db.get_zone_history_window(zone_ids=None, hours_back=1.0)
+    assert len(df_all) == 2
+
+    # Focus-zone cropped heatmap renders cleanly
+    venue = get_venue_presets()["festival_plaza"]
+    fig = plot_spatial_heatmap(np.zeros((100, 150), dtype=np.float32), venue, focus_zone_id="Z1")
+    assert "Z1" in (fig.layout.title.text or "")
 
 
 def test_ml_crowd_prediction_60m_and_sklearn_validation(tmp_path: Path) -> None:
@@ -606,7 +623,7 @@ def test_ai_emergency_assistant_camera_health_and_api(tmp_path: Path) -> None:
         ("How many people are currently inside?", "Current Occupancy"),
         ("Which exit has the lowest congestion?", "lowest congestion"),
         ("What are the predicted crowd conditions in 15 minutes?", "+15 min"),
-        ("Are there any active emergency incidents?", "Unattended Object"),
+        ("Are there any active emergency incidents?", "Active Emergency Incidents"),
         ("What evacuation strategy is recommended?", "Throttle inflow"),
     ]:
         rep = asst.answer(

@@ -322,8 +322,27 @@ def _base_layout(title: str = "", height: int = 310) -> dict:
     )
 
 
-def plot_spatial_heatmap(density_grid: np.ndarray, venue: VenuePreset, title: str = "Live Spatial Density Heatmap") -> go.Figure:
-    z_flip = np.flipud(density_grid)
+def plot_spatial_heatmap(
+    density_grid: np.ndarray,
+    venue: VenuePreset,
+    title: str = "Live Spatial Density Heatmap",
+    focus_zone_id: str | None = None,
+) -> go.Figure:
+    h, w = density_grid.shape
+    focus_z = venue.zone_map().get(focus_zone_id) if focus_zone_id else None
+    if focus_z is not None:
+        cx1 = max(0, int(round(focus_z.x1 * w)))
+        cx2 = min(w, max(cx1 + 2, int(round(focus_z.x2 * w))))
+        cy1 = max(0, int(round(focus_z.y1 * h)))
+        cy2 = min(h, max(cy1 + 2, int(round(focus_z.y2 * h))))
+        grid_use = density_grid[cy1:cy2, cx1:cx2]
+        zones_to_draw = [focus_z]
+        title = f"{focus_z.zone_id} — {focus_z.name} Density Heatmap"
+    else:
+        grid_use = density_grid
+        zones_to_draw = venue.zones
+
+    z_flip = np.flipud(grid_use)
     fig = go.Figure(
         data=go.Heatmap(
             z=z_flip,
@@ -335,20 +354,31 @@ def plot_spatial_heatmap(density_grid: np.ndarray, venue: VenuePreset, title: st
             hovertemplate="X: %{x} | Y: %{y} | Density: %{z:.2f}<extra></extra>",
         )
     )
-    h, w = density_grid.shape
-    for z in venue.zones:
-        x0, x1 = z.x1 * w, z.x2 * w
-        y0, y1 = (1.0 - z.y2) * h, (1.0 - z.y1) * h
-        fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, line=dict(color="rgba(255,255,255,0.45)", width=1, dash="dot"))
-        short_name = z.name.split()[0][:8]
+    if focus_z is None:
+        for z in zones_to_draw:
+            x0, x1 = z.x1 * w, z.x2 * w
+            y0, y1 = (1.0 - z.y2) * h, (1.0 - z.y1) * h
+            fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, line=dict(color="rgba(255,255,255,0.45)", width=1, dash="dot"))
+            short_name = z.name.split()[0][:8]
+            fig.add_annotation(
+                x=(x0 + x1) / 2,
+                y=(y0 + y1) / 2,
+                text=f"<b>{z.zone_id}</b><br>{short_name}",
+                showarrow=False,
+                font=dict(size=9, color="#FFFFFF"),
+                bgcolor="rgba(7,11,20,0.58)",
+                borderpad=3,
+            )
+    else:
+        gh, gw = grid_use.shape
         fig.add_annotation(
-            x=(x0 + x1) / 2,
-            y=(y0 + y1) / 2,
-            text=f"<b>{z.zone_id}</b><br>{short_name}",
+            x=gw / 2,
+            y=gh * 0.90,
+            text=f"<b>{focus_z.zone_id}</b> · {focus_z.name}",
             showarrow=False,
-            font=dict(size=9, color="#FFFFFF"),
-            bgcolor="rgba(7,11,20,0.58)",
-            borderpad=3,
+            font=dict(size=10, color="#FFFFFF"),
+            bgcolor="rgba(7,11,20,0.68)",
+            borderpad=4,
         )
     layout = _base_layout(title=title, height=295)
     layout["margin"] = dict(l=14, r=16, t=42, b=14)
@@ -467,14 +497,21 @@ def plot_risk_components_radar(zone_report: ZoneRiskReport) -> go.Figure:
     return fig
 
 
-def plot_live_timeline(history_df: pd.DataFrame) -> go.Figure:
+def plot_live_timeline(
+    history_df: pd.DataFrame,
+    title: str = "Real-Time Risk & Crowd Count Trajectory",
+    x_col: str = "elapsed_sec",
+    x_label: str = "Elapsed Time (s)",
+    risk_label: str = "Overall Risk",
+    count_label: str = "Total Crowd",
+) -> go.Figure:
     fig = go.Figure()
-    if not history_df.empty:
+    if not history_df.empty and x_col in history_df.columns:
         fig.add_trace(
             go.Scatter(
-                x=history_df["elapsed_sec"],
+                x=history_df[x_col],
                 y=history_df["overall_risk"],
-                name="Overall Risk",
+                name=risk_label,
                 mode="lines",
                 line=dict(color="#EF4444", width=2.5),
                 fill="tozeroy",
@@ -483,17 +520,17 @@ def plot_live_timeline(history_df: pd.DataFrame) -> go.Figure:
         )
         fig.add_trace(
             go.Scatter(
-                x=history_df["elapsed_sec"],
+                x=history_df[x_col],
                 y=history_df["total_count"],
-                name="Total Crowd",
+                name=count_label,
                 mode="lines",
                 yaxis="y2",
                 line=dict(color="#00E5FF", width=2, dash="dot"),
             )
         )
-    layout = _base_layout(title="Real-Time Risk & Crowd Count Trajectory", height=300)
+    layout = _base_layout(title=title, height=300)
     layout["margin"] = dict(l=48, r=54, t=46, b=62)
-    layout["xaxis"]["title"] = "Elapsed Time (s)"
+    layout["xaxis"]["title"] = x_label
     layout["yaxis"]["title"] = "Risk Score"
     layout["yaxis"]["range"] = [0, 105]
     layout["yaxis2"] = dict(

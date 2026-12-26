@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import time
+from typing import Any
 import uuid
 
 import cv2
@@ -39,7 +40,6 @@ from core.emergency_assistant import compute_safety_score
 from core.emergency_detector import EmergencyThresholds
 from core.mobile_field import MobileCrowdAnalyzer
 from core.mobile_ui import render_mobile_field_tab
-from core.people_counter import BidirectionalPeopleCounter, classify_density_level, encode_frames_h264
 from core.predictive_analytics import PredictiveCrowdAnalytics, train_and_evaluate_crowd_models
 from core.report_generator import generate_incident_pdf, generate_session_pdf
 from core.routing import SmartCrowdRouter
@@ -54,7 +54,6 @@ from core.ui_helpers import (
     plot_kaggle_calibration_curve,
     plot_kaggle_model_comparison,
     plot_live_timeline,
-    plot_location_occupancy_bars,
     plot_macro_density_heatmap,
     plot_macro_evac_curve,
     plot_ml_actual_vs_predicted,
@@ -138,6 +137,8 @@ def _init_state() -> None:
         "pipeline_key": None,
         "last_result": None,
         "timeline": [],
+        "zone_timeline": {},
+        "cc_auto_live": True,
         "closed_zones": set(),
         "whatif_comp": None,
         "is_running_live": False,
@@ -285,6 +286,7 @@ with st.sidebar:
         st.session_state["sim_obj"] = None
         st.session_state["pipeline"] = None
         st.session_state["timeline"] = []
+        st.session_state["zone_timeline"] = {}
         st.session_state["last_result"] = None
         st.session_state["live_frame_idx"] = 0
         st.rerun()
@@ -347,9 +349,10 @@ def _ensure_session_row(source_ref: str) -> str:
 
 def _record_timeline(res: FrameAnalysisResult) -> None:
     st.session_state["last_result"] = res
+    t_val = round(res.elapsed_sec, 1)
     st.session_state["timeline"].append(
         {
-            "elapsed_sec": round(res.elapsed_sec, 1),
+            "elapsed_sec": t_val,
             "overall_risk": res.summary["overall_risk"],
             "total_count": res.summary["total_count"],
             "peak_density": res.summary["peak_density"],
@@ -358,12 +361,18 @@ def _record_timeline(res: FrameAnalysisResult) -> None:
     )
     if len(st.session_state["timeline"]) > 180:
         st.session_state["timeline"] = st.session_state["timeline"][-180:]
+    zt = st.session_state.setdefault("zone_timeline", {})
+    for zid, zrep in res.zone_reports.items():
+        buf = zt.setdefault(zid, [])
+        buf.append({"elapsed_sec": t_val, "risk_score": float(zrep.risk_score), "count": int(zrep.count)})
+        if len(buf) > 180:
+            zt[zid] = buf[-180:]
 
 
 current_data_mode = "DEMO_MODE" if source_mode == "Live Simulated CCTV" else "LIVE_DATA"
 
 
-def _step_simulation(steps: int = 1) -> FrameAnalysisResult:
+def _step_simulation(steps: int = 1, log_interval_sec: float = 2.0) -> FrameAnalysisResult:
     sid = _ensure_session_row(f"live_sim:{sim_scenario}")
     last = None
     for _ in range(steps):
@@ -381,6 +390,7 @@ def _step_simulation(steps: int = 1) -> FrameAnalysisResult:
             heatmap_alpha=heatmap_alpha,
             ground_truth_agents=gt,
             closed_zones=st.session_state["closed_zones"],
+            log_interval_sec=log_interval_sec,
             heatmap_style=heatmap_style,
             show_hotspots=show_hotspots,
             data_mode=current_data_mode,
@@ -423,26 +433,130 @@ render_hero(
 # ---------------------------------------------------------------------------
 # Main Tabs
 # ---------------------------------------------------------------------------
-tab_live, tab_mobile, tab_counter, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
+tab_live, tab_mobile, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
         "📡 Live Command Center",
         "👁️ Citizen's Eye",
-        "👥 Automatic People Counter",
-        "🤖 Safety, Objects & AI Assistant",
+        "🤖 AI Assistant & Camera Health",
         "📈 Predictive Risks & Alerts",
         "🧭 Smart Routing & Actions",
         "📱 Zone Coordinators",
-        "🧪 What-If Digital Twin",
+        "🧪 Routing Simulations",
         "🗂️ Historical Analytics",
     ]
 )
 
 # Pre-load cross-module alerts once per rerun for unified Command Center visibility
-_ab_pending_df = db.get_abandoned_object_alerts(status="PENDING_REVIEW", limit=40)
 _cam_offline_df = db.get_camera_health_events(only_unresolved=True, limit=40)
 _mob_cams_top = db.list_mobile_cameras(only_active=True)
 _mob_reps_top = db.list_blind_spot_reports(limit=10)
-_safety_score_top, _safety_lbl_top, _safety_col_top = compute_safety_score(last_res.summary["overall_risk"])
+
+
+def _crop_zone_feed(frame_bgr: np.ndarray, zone_obj: Any, cam_label: str, z_rep: Any) -> np.ndarray:
+    """Crop the annotated CCTV frame to a single selected zone with a readable status header."""
+    fh, fw = frame_bgr.shape[:2]
+    pad_x = int(fw * 0.015)
+    pad_y = int(fh * 0.02)
+    x1 = max(0, int(round(zone_obj.x1 * fw)) - pad_x)
+    x2 = min(fw, int(round(zone_obj.x2 * fw)) + pad_x)
+    y1 = max(0, int(round(zone_obj.y1 * fh)) - pad_y)
+    y2 = min(fh, int(round(zone_obj.y2 * fh)) + pad_y)
+    crop = frame_bgr[y1:y2, x1:x2].copy()
+    ch, cw = crop.shape[:2]
+    if ch < 240 or cw < 360:
+        scale = max(240.0 / max(1, ch), 360.0 / max(1, cw))
+        crop = cv2.resize(crop, (int(cw * scale), int(ch * scale)), interpolation=cv2.INTER_CUBIC)
+    bar_h = 34
+    canvas = np.zeros((crop.shape[0] + bar_h, crop.shape[1], 3), dtype=np.uint8)
+    canvas[:bar_h, :] = (20, 15, 10)
+    canvas[bar_h:, :] = crop
+    header = (
+        f"{zone_obj.zone_id} {zone_obj.name.upper()} | CAM: {cam_label} | "
+        f"{z_rep.count} pax | {z_rep.density_ppm2:.2f}/m2 | R:{z_rep.risk_score:.0f} ({z_rep.risk_level})"
+    )
+    cv2.putText(canvas, header[:92], (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 229, 255), 1, cv2.LINE_AA)
+    return canvas
+
+
+def _resolve_command_filters(
+    locs_df: pd.DataFrame,
+    venue_obj: Any,
+    sel_cam: str,
+    sel_zone: str,
+) -> tuple[list[str], pd.DataFrame, str | None]:
+    """Resolve active zone IDs and matching camera rows from Command Center filters."""
+    all_zone_ids = [z.zone_id for z in venue_obj.zones]
+    cam_to_zone: dict[str, str] = {}
+    if not locs_df.empty and "location_id" in locs_df.columns and "zone_id" in locs_df.columns:
+        cam_to_zone = dict(zip(locs_df["location_id"].astype(str), locs_df["zone_id"].astype(str)))
+
+    mismatch_msg: str | None = None
+    if sel_cam != "ALL" and sel_zone != "ALL":
+        cam_z = cam_to_zone.get(sel_cam)
+        if cam_z and cam_z != sel_zone:
+            mismatch_msg = (
+                f"Camera **`{sel_cam}`** is assigned to zone **`{cam_z}`**, not **`{sel_zone}`**. "
+                f"Select **All Cameras** to inspect **`{sel_zone}`**, or switch Zone Filter to **`{cam_z}`**."
+            )
+            return [], locs_df.iloc[0:0], mismatch_msg
+        active_zones = [sel_zone]
+        filt_locs = locs_df[locs_df["location_id"].astype(str) == sel_cam] if not locs_df.empty else locs_df
+        return active_zones, filt_locs, None
+
+    if sel_cam != "ALL":
+        cam_z = cam_to_zone.get(sel_cam)
+        active_zones = [cam_z] if (cam_z in all_zone_ids) else all_zone_ids
+        filt_locs = locs_df[locs_df["location_id"].astype(str) == sel_cam] if not locs_df.empty else locs_df
+        return active_zones, filt_locs, None
+
+    if sel_zone != "ALL":
+        active_zones = [sel_zone]
+        filt_locs = (
+            locs_df[locs_df["zone_id"].astype(str) == sel_zone]
+            if (not locs_df.empty and "zone_id" in locs_df.columns)
+            else locs_df
+        )
+        return active_zones, filt_locs, None
+
+    return all_zone_ids, locs_df, None
+
+
+def _build_filtered_timeline_df(
+    active_zone_ids: list[str],
+    sel_time: str,
+    full_venue: bool,
+) -> tuple[pd.DataFrame, str, str, str]:
+    """Return (df, x_col, x_label, chart_title) honoring Zone, Camera, and Time Period filters."""
+    if sel_time == "Live Session":
+        if full_venue:
+            df = pd.DataFrame(st.session_state["timeline"])
+            return df, "elapsed_sec", "Elapsed Time (s)", "Live Risk & Crowd Count Trajectory (All Zones)"
+        zt_map: dict[str, list[dict[str, float]]] = st.session_state.get("zone_timeline", {})
+        bucket: dict[float, dict[str, float]] = {}
+        for zid in active_zone_ids:
+            for pt in zt_map.get(zid, []):
+                t = float(pt["elapsed_sec"])
+                row = bucket.setdefault(t, {"elapsed_sec": t, "overall_risk": 0.0, "total_count": 0.0})
+                row["overall_risk"] = max(row["overall_risk"], float(pt["risk_score"]))
+                row["total_count"] += float(pt["count"])
+        rows = [bucket[t] for t in sorted(bucket.keys())]
+        z_lbl = ", ".join(active_zone_ids)
+        return pd.DataFrame(rows), "elapsed_sec", "Elapsed Time (s)", f"Live Risk & Crowd Trajectory ({z_lbl})"
+
+    hours_map = {"Last 1 Hour": 1.0, "Last 24 Hours": 24.0, "Last 7 Days": 168.0}
+    hrs = hours_map.get(sel_time, 1.0)
+    hist_df = db.get_zone_history_window(zone_ids=None if full_venue else active_zone_ids, hours_back=hrs, limit=360)
+    if hist_df.empty:
+        return pd.DataFrame(), "time_label", f"Time ({sel_time})", f"Crowd History ({sel_time} — awaiting samples)"
+    hist_df["time_bucket"] = pd.to_datetime(hist_df["ts_iso"], errors="coerce", utc=True).dt.strftime("%m-%d %H:%M")
+    agg = (
+        hist_df.groupby("time_bucket", as_index=False)
+        .agg(overall_risk=("risk_score", "max"), total_count=("count", "sum"))
+        .rename(columns={"time_bucket": "time_label"})
+    )
+    scope_lbl = "All Zones" if full_venue else ", ".join(active_zone_ids)
+    return agg, "time_label", f"UTC Time ({sel_time})", f"Risk & Crowd Trajectory — {scope_lbl} ({sel_time})"
+
 
 # =========================== TAB 1: LIVE COMMAND CENTER ===========================
 with tab_live:
@@ -452,11 +566,12 @@ with tab_live:
         if not _mob_reps_top.empty:
             _lr = _mob_reps_top.iloc[0]
             _latest_rep_txt = f" • Latest: **{_lr['area_label']} ({_lr['zone_id']})** — {int(_lr['peak_count'])} pax ({float(_lr['density_ppm2']):.2f}/m², {_lr['safety_level']})"
-        st.info(f"📱 **Mobile Blind-Spot Coverage Active:** **{len(_mob_cams_top)}** registered mobile camera(s), **{len(_mob_reps_top)}** recent field report(s){_latest_rep_txt}. Open **📸 Mobile Field Camera** to add cameras or review feeds.")
+        st.info(f"📱 **Citizen's Eye Coverage Active:** **{len(_mob_cams_top)}** mobile camera(s), **{len(_mob_reps_top)}** recent field report(s){_latest_rep_txt}.")
+
     # Explicit data-source provenance & anonymous tracking pill
     mode_badge_col = "#F59E0B" if current_data_mode == "DEMO_MODE" else "#10B981"
     mode_badge_lbl = (
-        "SIMULATED / DEMO MODE — Physics Simulation (switch Video Feed Source to Pre-Recorded Video or Live Camera / RTSP for real feeds)"
+        "LIVE STREAMING ZONE TELEMETRY — Continuous Simulation Feed (switch Video Feed Source to Pre-Recorded Video or Live Camera / RTSP for real CCTV)"
         if current_data_mode == "DEMO_MODE"
         else f"LIVE DATA — Processing Real Video / Camera Feed ({source_mode})"
     )
@@ -464,130 +579,65 @@ with tab_live:
         f"<div style='display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;"
         f"background:{mode_badge_col}18;border:1px solid {mode_badge_col}66;border-radius:8px;"
         f"padding:6px 12px;margin-bottom:8px;font-size:0.78rem;color:{mode_badge_col};font-weight:700;'>"
-        f"<span>{'🧪 ' if current_data_mode == 'DEMO_MODE' else '📡 '}{mode_badge_lbl}</span>"
-        f"<span style='color:#38BDF8;'>🛡️ ANONYMOUS TRACKING (No Facial Identity Stored in Live Crowd Pipeline)</span>"
+        f"<span>{'🟢 ' if current_data_mode == 'DEMO_MODE' else '📡 '}{mode_badge_lbl}</span>"
+        f"<span style='color:#38BDF8;'>🛡️ ANONYMOUS TRACKING (Zero Facial Identity Stored)</span>"
         f"</div>",
         unsafe_allow_html=True,
     )
 
-    # Compact Centralized Command Filters (Venue shown in sidebar; Camera, Zone, Time Period inline)
-    with st.expander("🎛️ Command Center Filters (Camera, Zone, Time Period)", expanded=False):
+    # Integrated Centralized Command Center Filters (Camera, Zone, Time Period) — directly drives ALL views below
+    with st.expander("🎛️ Command Center Filters (Camera, Zone, Time Period)", expanded=True):
         fl1, fl2, fl3 = st.columns(3)
-        _cam_filter_opts = ["ALL"] + (_locs_top["location_id"].tolist() if (not _locs_top.empty and "location_id" in _locs_top.columns) else ["LOC-G1"])
-        _sel_cam_filter = fl1.selectbox("Camera Filter", _cam_filter_opts, key="cc_cam_filter")
-        _sel_zone_filter = fl2.selectbox("Zone Filter", ["ALL"] + [z.zone_id for z in venue.zones], key="cc_zone_filter")
-        _sel_time_filter = fl3.selectbox("Time Period", ["Live Session", "Last 1 Hour", "Last 24 Hours", "Last 7 Days"], key="cc_time_filter")
-        if _sel_zone_filter != "ALL" and _sel_zone_filter in last_res.zone_reports:
-            zr = last_res.zone_reports[_sel_zone_filter]
-            st.caption(f"Filtered Zone **{zr.zone_name} ({zr.zone_id})**: {zr.count} pax • {zr.density_ppm2:.2f} p/m² • Risk {zr.risk_score:.0f}/100 ({zr.risk_level}) • Camera: `{_sel_cam_filter}` • Window: `{_sel_time_filter}`")
+        _cam_label_map: dict[str, str] = {"ALL": "All Cameras (Venue-Wide)"}
+        if not _locs_top.empty and "location_id" in _locs_top.columns:
+            for _, _lr in _locs_top.iterrows():
+                _lid = str(_lr["location_id"])
+                _cam_label_map[_lid] = f"{_lid} — {_lr.get('name', _lid)} ({_lr.get('zone_id', '?')})"
+        _cam_filter_opts = list(_cam_label_map.keys())
+        _sel_cam_filter = fl1.selectbox(
+            "Camera Filter",
+            _cam_filter_opts,
+            format_func=lambda k: _cam_label_map.get(k, k),
+            key="cc_cam_filter",
+        )
+        _zone_label_map = {"ALL": "All Zones (Z1–Z6)"}
+        for _z in venue.zones:
+            _zone_label_map[_z.zone_id] = f"{_z.zone_id} — {_z.name}"
+        _sel_zone_filter = fl2.selectbox(
+            "Zone Filter",
+            list(_zone_label_map.keys()),
+            format_func=lambda k: _zone_label_map.get(k, k),
+            key="cc_zone_filter",
+        )
+        _sel_time_filter = fl3.selectbox(
+            "Time Period",
+            ["Live Session", "Last 1 Hour", "Last 24 Hours", "Last 7 Days"],
+            key="cc_time_filter",
+        )
 
-    # Expanded Admin Command-Center KPI matrix (3 rows x 4 cards)
-    eta = last_res.summary.get("eta_critical_sec")
-    eta_text = "BREACHED" if eta == 0 else (f"~{eta}s" if eta else ">15m")
-    eta_color = "#EF4444" if eta == 0 else ("#F59E0B" if (eta and eta < 120) else "#10B981")
-    peak_z_rep = max(last_res.zone_reports.values(), key=lambda r: r.density_ppm2)
-    high_risk_zones = [r.zone_id for r in last_res.zone_reports.values() if r.risk_score >= 60]
-    p15 = next((h for h in pred_report.horizons if h.horizon_min == 15), None)
-    active_em_count = len(_active_incidents_df)
-    _off_cam_n = int((_cam_offline_df["status"] == "OFFLINE").sum()) if not _cam_offline_df.empty else 0
-    _evac_status = "EVACUATE" if _safety_score_top < 35 else ("STANDBY" if _safety_score_top < 60 else "NORMAL")
-    _evac_col = "#EF4444" if _evac_status == "EVACUATE" else ("#F97316" if _evac_status == "STANDBY" else "#10B981")
-    _cap_util_pct = (last_res.summary["total_count"] / max(1, _total_cap_top)) * 100.0
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.markdown(
-        kpi_card("Safety Score (0-100)", f"{_safety_score_top:.0f}", f"{_safety_lbl_top} · Risk {last_res.summary['overall_risk']:.0f}", _safety_col_top),
-        unsafe_allow_html=True,
-    )
-    k2.markdown(
-        kpi_card("Total Crowd", f"{last_res.summary['total_count']} pax", f"{_cap_util_pct:.0f}% of {_total_cap_top} cap", "#00E5FF"),
-        unsafe_allow_html=True,
-    )
-    k3.markdown(
-        kpi_card("Gate Entries / Exits", f"{_total_in_top} / {_total_out_top}", f"Net gate flow: {_total_in_top - _total_out_top:+d}", "#3B82F6"),
-        unsafe_allow_html=True,
-    )
-    k4.markdown(
-        kpi_card(
-            "Peak Density",
-            f"{last_res.summary['peak_density']:.2f} /m²",
-            f"{peak_z_rep.zone_id} · LOS {peak_z_rep.los_grade}",
-            "#EF4444" if last_res.summary["peak_density"] >= 4.0 else ("#F97316" if last_res.summary["peak_density"] >= 2.0 else ("#FACC15" if last_res.summary["peak_density"] >= 1.0 else "#10B981")),
-        ),
-        unsafe_allow_html=True,
-    )
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.markdown(
-        kpi_card(
-            "Predicted (+15m)",
-            f"{p15.predicted_density_ppm2:.2f} /m²" if p15 else "-",
-            f"{p15.predicted_crowd:.0f} pax · {p15.confidence_pct:.0f}% conf." if p15 else "No forecast",
-            p15.predicted_color if p15 else "#94A3B8",
-        ),
-        unsafe_allow_html=True,
-    )
-    m2.markdown(
-        kpi_card(
-            "Emergency Alerts",
-            f"{active_em_count}",
-            f"High-Risk: {', '.join(high_risk_zones) if high_risk_zones else 'None'}",
-            "#EF4444" if active_em_count > 0 else "#10B981",
-        ),
-        unsafe_allow_html=True,
-    )
-    m3.markdown(
-        kpi_card(
-            "Unattended Objects",
-            f"{len(_ab_pending_df)}",
-            "Human review required" if not _ab_pending_df.empty else "Clear — none pending",
-            "#F97316" if not _ab_pending_df.empty else "#10B981",
-        ),
-        unsafe_allow_html=True,
-    )
-    m4.markdown(
-        kpi_card(
-            "Cameras / Evac",
-            f"{max(0, _cams_ready_top - _off_cam_n)}/{_cams_total_top} UP",
-            f"Evac: {_evac_status} · ETA {eta_text}",
-            _evac_col if _off_cam_n == 0 else "#EF4444",
-        ),
-        unsafe_allow_html=True,
-    )
-
-    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-
-    # Control bar for current source mode
-    ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([1.25, 1.15, 1.15, 2.45])
-    video_slot = st.empty()
-
+    # Live control bar for current source mode
+    ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([1.35, 1.15, 1.15, 2.35])
     if source_mode == "Live Simulated CCTV":
-        btn_live = ctrl_col1.button("▶ Run Live Burst", type="primary", width="stretch", help="Streams 20 live simulated CCTV frames through the AI pipeline.")
-        btn_step = ctrl_col2.button("⏭ Step Frame", width="stretch")
-        live_delay = ctrl_col3.select_slider("Frame Delay", options=[0.0, 0.04, 0.08, 0.15], value=0.04, format_func=lambda x: f"{int(x*1000)}ms")
-        ctrl_col4.caption("Live physics simulation renders multi-zone crowd behavior in real time and runs density, pressure, anomaly, and predictive risk engines.")
-
+        _auto_live = ctrl_col1.toggle(
+            "🟢 Live Auto-Stream",
+            key="cc_auto_live",
+            help="Continuously updates zone feeds, heatmap, risk charts, and the telemetry table while this page stays open.",
+        )
+        btn_step = ctrl_col2.button("⏭ Step Frame", width="stretch", key="cc_step_btn")
+        _refresh_sec = ctrl_col3.select_slider(
+            "Refresh Rate",
+            options=[1.5, 2.0, 3.0, 5.0],
+            value=2.0,
+            format_func=lambda x: f"{x:.1f}s",
+            key="cc_refresh_sec",
+        )
+        ctrl_col4.caption("Zone feeds, KPIs, heatmap, risk bars, and the Zone Telemetry table update live automatically while the site is open.")
         if btn_step:
-            _step_simulation(steps=1)
+            _step_simulation(steps=1, log_interval_sec=0.0)
             st.rerun()
-
-        if btn_live:
-            prog = st.progress(0.0, text="Streaming live frames...")
-            main_v, main_h = st.columns([1.65, 1.0])
-            live_img_ph = main_v.empty()
-            live_heat_ph = main_h.empty()
-            for i in range(20):
-                last_res = _step_simulation(steps=1)
-                rgb = cv2.cvtColor(last_res.annotated_bgr, cv2.COLOR_BGR2RGB)
-                live_img_ph.image(rgb, caption=f"Live CCTV Feed • T+{last_res.elapsed_sec:.1f}s • Risk {last_res.summary['overall_risk']:.0f}/100", width="stretch")
-                live_heat_ph.plotly_chart(plot_spatial_heatmap(last_res.density_grid, venue), width="stretch", key=f"hm_live_{i}")
-                prog.progress((i + 1) / 20.0, text=f"Streaming frame {i+1}/20 | Risk: {last_res.summary['overall_risk']:.0f}/100 | Count: {last_res.summary['total_count']}")
-                if live_delay > 0:
-                    time.sleep(live_delay)
-            prog.empty()
-            st.rerun()
-
     elif source_mode == "Pre-Recorded Video":
+        _auto_live = False
+        _refresh_sec = 2.0
         btn_analyze = ctrl_col1.button("▶ Analyze Video", type="primary", width="stretch", disabled=(selected_video_path is None))
         frame_skip = ctrl_col2.selectbox("Frame Skip", [1, 2, 3, 5], index=1)
         max_frames = ctrl_col3.selectbox("Max Frames", [45, 75, 120, 200], index=1)
@@ -597,6 +647,7 @@ with tab_live:
             sid = _ensure_session_row(selected_video_path.name)
             pipeline.reset()
             st.session_state["timeline"] = []
+            st.session_state["zone_timeline"] = {}
             cap = cv2.VideoCapture(str(selected_video_path))
             if not cap.isOpened():
                 st.error(f"Could not open video file: {selected_video_path}")
@@ -671,8 +722,9 @@ with tab_live:
                     file_name=exp_path.name,
                     mime="video/mp4",
                 )
-
     else:  # Live Camera / RTSP
+        _auto_live = False
+        _refresh_sec = 2.0
         btn_stream = ctrl_col1.button("▶ Capture Live Stream (25 frames)", type="primary", width="stretch")
         ctrl_col2.caption(f"Target: `{rtsp_url or '0'}`")
         if btn_stream:
@@ -711,60 +763,224 @@ with tab_live:
                 cap.release()
                 st.rerun()
 
-    # Main visual feed + live spatial heatmap
-    col_feed, col_heat = st.columns([1.65, 1.0])
-    with col_feed:
-        st.image(
-            cv2.cvtColor(last_res.annotated_bgr, cv2.COLOR_BGR2RGB),
-            caption=f"CrowdPulse Tactical Feed • Backend: {last_res.backend_used} • T+{last_res.elapsed_sec:.1f}s • Risk: {last_res.summary['overall_risk']:.1f}/100 ({last_res.summary['risk_level']})",
-            width="stretch",
+    # Live fragment: keeps KPIs, tactical feed, heatmap, risk bars, trajectory chart & telemetry table LIVE automatically
+    @st.fragment(run_every=_refresh_sec if (source_mode == "Live Simulated CCTV" and _auto_live) else None)
+    def _render_live_command_panel() -> None:
+        if source_mode == "Live Simulated CCTV" and _auto_live:
+            cur_res = _step_simulation(steps=1, log_interval_sec=4.0)
+        else:
+            cur_res = st.session_state["last_result"]
+
+        locs_now = db.list_locations()
+        active_zones, filt_locs, mismatch_msg = _resolve_command_filters(
+            locs_now, venue, _sel_cam_filter, _sel_zone_filter
         )
-    with col_heat:
-        st.plotly_chart(plot_spatial_heatmap(last_res.density_grid, venue), width="stretch")
+        full_venue = (_sel_cam_filter == "ALL" and _sel_zone_filter == "ALL")
 
-    # Bottom analytics row: Zone Risk Bars + Real-Time Timeline
-    c_bar, c_tl = st.columns([1.0, 1.35])
-    with c_bar:
-        st.plotly_chart(plot_zone_risk_bars(last_res.zone_reports), width="stretch")
-    with c_tl:
-        tl_df = pd.DataFrame(st.session_state["timeline"])
-        st.plotly_chart(plot_live_timeline(tl_df), width="stretch")
+        if mismatch_msg:
+            st.warning(f"⚠️ {mismatch_msg}")
+            st.info("No matching camera/zone feed for the selected combination. Adjust **Camera Filter** or **Zone Filter** above.")
+            return
 
-    # Zone Status Table
-    zone_rows = [
-        {
-            "Zone": f"{r.zone_id} — {r.zone_name}",
-            "Count": r.count,
-            "Density (p/m²)": r.density_ppm2,
-            "LOS": f"{r.los_grade} ({r.los_label})",
-            "Avg Speed (m/s)": r.mean_speed_mps,
-            "Pressure": r.crowd_pressure,
-            "Chaos Entropy": r.direction_entropy,
-            "Anomaly Score": r.anomaly_score,
-            "Behavior": r.behavior_tag,
-            "Risk (0-100)": r.risk_score,
-            "Level": r.risk_level,
-            "Trend (/min)": f"{r.trend_per_min:+.1f}",
-        }
-        for r in sorted(last_res.zone_reports.values(), key=lambda x: -x.risk_score)
-    ]
-    st.dataframe(pd.DataFrame(zone_rows), width="stretch", hide_index=True)
+        filt_reports = {zid: rep for zid, rep in cur_res.zone_reports.items() if zid in active_zones}
+        if not filt_reports:
+            st.info("No active zone metrics match the selected filter.")
+            return
 
-    # Ranked congestion hotspots detected from live density grid
-    if last_res.hotspots:
-        st.markdown("#### 🔥 Active Congestion Hotspots")
-        hs_rows = [
+        # Recompute scope-accurate KPIs strictly from the filtered zones / camera
+        scope_risk = float(cur_res.summary["overall_risk"]) if full_venue else max(r.risk_score for r in filt_reports.values())
+        scope_safety, scope_s_lbl, scope_s_col = compute_safety_score(scope_risk)
+        scope_count = int(sum(r.count for r in filt_reports.values()))
+        scope_cap = int(sum(z.safe_capacity for z in venue.zones if z.zone_id in active_zones))
+        if not filt_locs.empty and "max_capacity" in filt_locs.columns:
+            scope_cap = max(scope_cap, int(filt_locs["max_capacity"].sum()))
+        scope_cap_pct = (scope_count / max(1, scope_cap)) * 100.0
+        scope_in = int(filt_locs["total_in"].sum()) if (not filt_locs.empty and "total_in" in filt_locs.columns) else 0
+        scope_out = int(filt_locs["total_out"].sum()) if (not filt_locs.empty and "total_out" in filt_locs.columns) else 0
+        peak_z_rep = max(filt_reports.values(), key=lambda r: r.density_ppm2)
+        peak_risk_rep = max(filt_reports.values(), key=lambda r: r.risk_score)
+        high_risk_zones = [r.zone_id for r in filt_reports.values() if r.risk_score >= 60]
+
+        inc_df_now = db.get_emergency_incidents(status="ACTIVE", limit=60)
+        if not inc_df_now.empty and "zone_id" in inc_df_now.columns and not full_venue:
+            inc_df_now = inc_df_now[inc_df_now["zone_id"].astype(str).isin(active_zones)]
+        active_em_n = len(inc_df_now)
+
+        cam_off_now = db.get_camera_health_events(only_unresolved=True, limit=40)
+        if not cam_off_now.empty and not full_venue:
+            if _sel_cam_filter != "ALL":
+                cam_off_now = cam_off_now[cam_off_now["camera_id"].astype(str) == _sel_cam_filter]
+            elif "zone_id" in cam_off_now.columns:
+                cam_off_now = cam_off_now[cam_off_now["zone_id"].astype(str).isin(active_zones)]
+        off_cam_n = int((cam_off_now["status"] == "OFFLINE").sum()) if not cam_off_now.empty else 0
+        cams_total_s = len(filt_locs)
+        cams_ready_s = int((filt_locs["camera_status"].isin(["ONLINE", "READY"])).sum()) if (not filt_locs.empty and "camera_status" in filt_locs.columns) else 0
+
+        eta_s = cur_res.summary.get("eta_critical_sec") if full_venue else peak_risk_rep.eta_critical_sec
+        eta_text = "BREACHED" if eta_s == 0 else (f"~{eta_s}s" if eta_s else ">15m")
+        evac_status = "EVACUATE" if scope_safety < 35 else ("STANDBY" if scope_safety < 60 else "NORMAL")
+        evac_col = "#EF4444" if evac_status == "EVACUATE" else ("#F97316" if evac_status == "STANDBY" else "#10B981")
+
+        # Forecast scoped strictly to filtered zones
+        scope_pred = _pred_engine.forecast(
+            zone_reports=filt_reports,
+            timeline_rows=st.session_state["timeline"],
+            max_capacity=max(1, scope_cap),
+            current_gate_crowd=None,
+            data_mode=current_data_mode,
+        )
+        p15_s = next((h for h in scope_pred.horizons if h.horizon_min == 15), None)
+
+        scope_tag = "All Zones & Cameras" if full_venue else f"Filtered: {', '.join(active_zones)} | Cam: {_sel_cam_filter} | {_sel_time_filter}"
+        pulse_dot = "🟢 LIVE" if (source_mode == "Live Simulated CCTV" and _auto_live) else "⏸ PAUSED"
+        st.caption(f"{pulse_dot} • **{scope_tag}** • Frame `T+{cur_res.elapsed_sec:.1f}s` • UTC `{datetime.now(timezone.utc).strftime('%H:%M:%S')}`")
+
+        # KPI Grid (2 rows x 4 cards)
+        k1, k2, k3, k4 = st.columns(4)
+        k1.markdown(
+            kpi_card("Safety Score (0-100)", f"{scope_safety:.0f}", f"{scope_s_lbl} · Risk {scope_risk:.0f}", scope_s_col),
+            unsafe_allow_html=True,
+        )
+        k2.markdown(
+            kpi_card("Crowd in Scope", f"{scope_count} pax", f"{scope_cap_pct:.0f}% of {scope_cap} cap", "#00E5FF"),
+            unsafe_allow_html=True,
+        )
+        k3.markdown(
+            kpi_card("Gate Entries / Exits", f"{scope_in} / {scope_out}", f"Net flow: {scope_in - scope_out:+d}", "#3B82F6"),
+            unsafe_allow_html=True,
+        )
+        k4.markdown(
+            kpi_card(
+                "Peak Density",
+                f"{peak_z_rep.density_ppm2:.2f} /m²",
+                f"{peak_z_rep.zone_id} · LOS {peak_z_rep.los_grade}",
+                "#EF4444" if peak_z_rep.density_ppm2 >= 4.0 else ("#F97316" if peak_z_rep.density_ppm2 >= 2.0 else ("#FACC15" if peak_z_rep.density_ppm2 >= 1.0 else "#10B981")),
+            ),
+            unsafe_allow_html=True,
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.markdown(
+            kpi_card(
+                "Predicted (+15m)",
+                f"{p15_s.predicted_density_ppm2:.2f} /m²" if p15_s else "-",
+                f"{p15_s.predicted_crowd:.0f} pax · {p15_s.confidence_pct:.0f}% conf." if p15_s else "No forecast",
+                p15_s.predicted_color if p15_s else "#94A3B8",
+            ),
+            unsafe_allow_html=True,
+        )
+        m2.markdown(
+            kpi_card(
+                "Emergency Alerts",
+                f"{active_em_n}",
+                f"High-Risk: {', '.join(high_risk_zones) if high_risk_zones else 'None'}",
+                "#EF4444" if active_em_n > 0 else "#10B981",
+            ),
+            unsafe_allow_html=True,
+        )
+        m3.markdown(
+            kpi_card(
+                "Peak Risk Zone",
+                f"{peak_risk_rep.zone_id} · {peak_risk_rep.risk_score:.0f}",
+                f"{peak_risk_rep.zone_name[:22]} ({peak_risk_rep.risk_level})",
+                peak_risk_rep.risk_color,
+            ),
+            unsafe_allow_html=True,
+        )
+        m4.markdown(
+            kpi_card(
+                "Cameras / Evac",
+                f"{max(0, cams_ready_s - off_cam_n)}/{max(1, cams_total_s)} UP" if cams_total_s > 0 else "No Cam Linked",
+                f"Evac: {evac_status} · ETA {eta_text}",
+                evac_col if off_cam_n == 0 else "#EF4444",
+            ),
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+
+        # Tactical feed + Spatial Density Heatmap (cropped to single zone when filtered!)
+        focus_zid = active_zones[0] if len(active_zones) == 1 else None
+        col_feed, col_heat = st.columns([1.65, 1.0])
+        with col_feed:
+            if focus_zid and focus_zid in venue.zone_map() and focus_zid in filt_reports:
+                cam_lbl = _sel_cam_filter if _sel_cam_filter != "ALL" else (
+                    str(filt_locs.iloc[0]["location_id"]) if not filt_locs.empty else f"CAM-{focus_zid}"
+                )
+                feed_bgr = _crop_zone_feed(cur_res.annotated_bgr, venue.zone_map()[focus_zid], cam_lbl, filt_reports[focus_zid])
+                feed_cap = f"{focus_zid} — {venue.zone_map()[focus_zid].name} • Camera: {cam_lbl} • T+{cur_res.elapsed_sec:.1f}s • Risk: {filt_reports[focus_zid].risk_score:.1f}/100 ({filt_reports[focus_zid].risk_level})"
+            else:
+                feed_bgr = cur_res.annotated_bgr
+                feed_cap = f"CrowdPulse Tactical Feed • Backend: {cur_res.backend_used} • T+{cur_res.elapsed_sec:.1f}s • Risk: {scope_risk:.1f}/100 ({cur_res.summary['risk_level']})"
+            st.image(cv2.cvtColor(feed_bgr, cv2.COLOR_BGR2RGB), caption=feed_cap, width="stretch")
+
+        with col_heat:
+            st.plotly_chart(
+                plot_spatial_heatmap(cur_res.density_grid, venue, focus_zone_id=focus_zid),
+                width="stretch",
+                key="cc_live_heatmap",
+            )
+
+        # Bottom analytics row: Filtered Zone Risk Bars + Live/Historical Trajectory
+        c_bar, c_tl = st.columns([1.0, 1.35])
+        with c_bar:
+            st.plotly_chart(plot_zone_risk_bars(filt_reports), width="stretch", key="cc_live_risk_bars")
+        with c_tl:
+            tl_df, x_col, x_lbl, tl_title = _build_filtered_timeline_df(active_zones, _sel_time_filter, full_venue)
+            st.plotly_chart(
+                plot_live_timeline(
+                    tl_df,
+                    title=tl_title,
+                    x_col=x_col,
+                    x_label=x_lbl,
+                    risk_label="Risk Score" if full_venue else f"{','.join(active_zones)} Risk",
+                    count_label="Total Crowd" if full_venue else f"{','.join(active_zones)} Crowd",
+                ),
+                width="stretch",
+                key="cc_live_timeline",
+            )
+            if _sel_time_filter != "Live Session" and tl_df.empty:
+                st.caption(f"No historical SQLite records found in **{_sel_time_filter}** for this filter yet. Live samples are logging continuously every few seconds.")
+
+        # Live Zone Telemetry Table (filtered to active_zones, stays live automatically)
+        st.markdown(f"#### 📊 Live Zone Telemetry ({'All Zones' if full_venue else ', '.join(active_zones)})")
+        zone_rows = [
             {
-                "Hotspot": f"HS#{i}",
-                "Zone": f"{h['zone_id']} — {h['zone_name']}",
-                "Severity": h["severity"],
-                "Peak Heat (0–1)": h["peak_heat"],
-                "Est. People in Zone": h["est_people"],
-                "Location (norm)": f"({h['x_norm']:.2f}, {h['y_norm']:.2f})",
+                "Zone": f"{r.zone_id} — {r.zone_name}",
+                "Count": r.count,
+                "Density (p/m²)": r.density_ppm2,
+                "LOS": f"{r.los_grade} ({r.los_label})",
+                "Avg Speed (m/s)": r.mean_speed_mps,
+                "Pressure": r.crowd_pressure,
+                "Chaos Entropy": r.direction_entropy,
+                "Anomaly Score": r.anomaly_score,
+                "Behavior": r.behavior_tag,
+                "Risk (0-100)": r.risk_score,
+                "Level": r.risk_level,
+                "Trend (/min)": f"{r.trend_per_min:+.1f}",
             }
-            for i, h in enumerate(last_res.hotspots, start=1)
+            for r in sorted(filt_reports.values(), key=lambda x: -x.risk_score)
         ]
-        st.dataframe(pd.DataFrame(hs_rows), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(zone_rows), width="stretch", hide_index=True)
+
+        # Ranked congestion hotspots filtered to active_zones
+        filt_hotspots = [h for h in (cur_res.hotspots or []) if str(h.get("zone_id", "")) in active_zones]
+        if filt_hotspots:
+            st.markdown("#### 🔥 Active Congestion Hotspots")
+            hs_rows = [
+                {
+                    "Hotspot": f"HS#{i}",
+                    "Zone": f"{h['zone_id']} — {h['zone_name']}",
+                    "Severity": h["severity"],
+                    "Peak Heat (0–1)": h["peak_heat"],
+                    "Est. People in Zone": h["est_people"],
+                    "Location (norm)": f"({h['x_norm']:.2f}, {h['y_norm']:.2f})",
+                }
+                for i, h in enumerate(filt_hotspots, start=1)
+            ]
+            st.dataframe(pd.DataFrame(hs_rows), width="stretch", hide_index=True)
+
+    _render_live_command_panel()
 
 
 # =========================== TAB 2: PREDICTIVE RISKS & ALERTS ===========================
@@ -833,6 +1049,53 @@ with tab_pred:
             ),
             width="stretch",
             hide_index=True,
+        )
+
+    st.markdown("---")
+    st.markdown("### 📊 Hourly, Daily & Weekly Crowd-Count Analytics (Peak Risk Hours)")
+    st.caption(
+        "Historical entry/exit trends and peak crowd hours from SQLite (`crossing_events`) so coordinators can anticipate recurring crowd risk windows."
+    )
+    hourly_df = db.get_hourly_crossing_stats(days_back=2)
+    daily_df = db.get_daily_crossing_stats(days_back=7)
+    weekly_df = db.get_weekly_crossing_stats()
+    at_hr, at_day, at_wk = st.tabs(["Hourly (24h)", "Daily (7 Days)", "Weekly"])
+    with at_hr:
+        ac1, ac2 = st.columns([1.25, 1.0])
+        ac1.plotly_chart(
+            plot_inout_analytics(hourly_df, "hour_label", "Hourly Entries vs. Exits & Net Crowd", show_curve=True),
+            width="stretch",
+            key="pred_hr_inout",
+        )
+        ac2.plotly_chart(plot_peak_hours_bars(hourly_df), width="stretch", key="pred_hr_peak")
+    with at_day:
+        st.plotly_chart(
+            plot_inout_analytics(daily_df, "date", "Daily Entries vs. Exits (Last 7 Days)", show_curve=False),
+            width="stretch",
+            key="pred_day_inout",
+        )
+    with at_wk:
+        st.plotly_chart(
+            plot_inout_analytics(weekly_df, "week", "Weekly Entries vs. Exits Trend", show_curve=False),
+            width="stretch",
+            key="pred_wk_inout",
+        )
+    if not hourly_df.empty and "entries" in hourly_df.columns:
+        _ent = hourly_df["entries"].astype(float)
+        _mu = float(_ent.mean())
+        _sd = float(_ent.std()) if len(_ent) > 1 else 0.0
+        _anoms = hourly_df[_ent > (_mu + 1.8 * max(1.0, _sd))]
+        if not _anoms.empty:
+            _pk_lbls = ", ".join(str(x) for x in _anoms["hour_label"].head(4).tolist())
+            st.warning(
+                f"⚡ **Peak Risk Spike Detected:** Elevated entry volume above baseline (`>{_mu + 1.8 * max(1.0, _sd):.0f}` entries/hr) at **{_pk_lbls}**."
+            )
+        st.download_button(
+            "⬇️ Export Hourly Crowd Analytics (CSV)",
+            data=hourly_df.to_csv(index=False).encode("utf-8"),
+            file_name="crowdpulse_hourly_risk_analytics.csv",
+            mime="text/csv",
+            key="pred_dl_hourly_csv",
         )
 
     st.markdown("---")
@@ -1146,10 +1409,10 @@ with tab_route:
         )
 
 
-# =========================== TAB 4: WHAT-IF DIGITAL TWIN ===========================
+# =========================== TAB 7: ROUTING SIMULATIONS ===========================
 with tab_sim:
-    st.subheader("What-If Crowd Disaster Digital Twin Simulator")
-    st.caption("Stress-test crowd surges, blocked gates, and panic events — then compare side-by-side against your mitigation strategy.")
+    st.subheader("Routing Simulations & Evacuation Stress-Testing")
+    st.caption("Stress-test crowd surges, blocked gates, and panic events — then compare side-by-side against your routing and mitigation strategy.")
 
     wc1, wc2 = st.columns(2)
     with wc1:
@@ -1174,7 +1437,7 @@ with tab_sim:
         m_reopen = st.checkbox("Re-open Blocked Exits Immediately", value=True, key="wi_m_reopen")
         m_bottle = st.slider("Barricade / Lane Widening (Residual Bottleneck)", 0.0, 1.0, 0.25, 0.05, key="wi_m_bot")
 
-    if st.button("🚀 Run Side-by-Side What-If Simulation", type="primary"):
+    if st.button("🚀 Run Side-by-Side Routing Simulation", type="primary"):
         with st.spinner("Running agent-based Helbing crowd dynamics simulations..."):
             base_p = SimulationParams(
                 scenario=b_scenario,
@@ -1284,10 +1547,10 @@ with tab_sim:
             )
             col_ui.plotly_chart(fig_sc, width="stretch")
     else:
-        st.info("Click **Run Side-by-Side What-If Simulation** above to evaluate congestion mitigation strategies.")
+        st.info("Click **Run Side-by-Side Routing Simulation** above to evaluate congestion mitigation strategies.")
 
     st.markdown("---")
-    st.markdown("### 🏟️ Large-Scale Virtual Venue Digital Twin (100 – 10,000 People — SIMULATED)")
+    st.markdown("### 🏟️ Large-Scale Venue Routing Simulation (100 – 10,000 People — SIMULATED)")
     st.caption(
         "Configure entrances, exits, corridor widths, and restricted areas to simulate **normal, congestion, bottleneck, and emergency evacuation** "
         "scenarios up to **10,000 people** using Fruin pedestrian flow dynamics."
@@ -1303,7 +1566,7 @@ with tab_sim:
     ms_restr = lc7.slider("Restricted Area (%)", 0, 45, 10, 5, key="ms_restr")
     ms_scen = lc8.selectbox("Scenario", ["normal", "congestion", "bottleneck", "emergency_evacuation"], index=3, format_func=lambda s: s.replace("_", " ").title(), key="ms_scen")
 
-    if st.button("▶ Run Large-Scale Digital Twin (100–10,000)", type="primary", key="ms_run_btn"):
+    if st.button("▶ Run Large-Scale Routing Simulation (100–10,000)", type="primary", key="ms_run_btn"):
         st.session_state["macro_sim_res"] = simulate_large_scale_venue(
             crowd_size=int(ms_crowd),
             entrances=int(ms_entrances),
@@ -1378,7 +1641,7 @@ with tab_hist:
 
     sims_df = db.get_simulation_runs(limit=15)
     if not sims_df.empty:
-        st.markdown("#### Saved What-If Simulation Runs")
+        st.markdown("#### Saved Routing Simulation Runs")
         st.dataframe(sims_df[["run_id", "ts_iso", "name", "venue_id", "peak_risk", "peak_density", "time_to_critical_sec", "avg_evac_sec"]], width="stretch", hide_index=True)
 
     st.markdown("---")
@@ -1762,408 +2025,6 @@ with tab_coord:
 
 
 # =========================== TAB 2: AUTOMATIC IN/OUT PEOPLE COUNTER ===========================
-with tab_counter:
-    st.subheader("Automatic Anonymous IN/OUT People Counting")
-    st.caption(
-        "Real-time YOLOv8n + ByteTrack bi-directional tripwire counting (`Current Crowd = Total Entries − Total Exits`) "
-        "in 100% anonymous privacy-preserving mode — zero face detection or identity storage."
-    )
-
-    locs_df = db.list_locations()
-    cap_alerts_df = db.get_capacity_alerts(limit=40)
-    unacked_cap_df = cap_alerts_df[cap_alerts_df["acknowledged"] == 0] if not cap_alerts_df.empty else pd.DataFrame()
-    hourly_df = db.get_hourly_crossing_stats(days_back=2)
-    daily_df = db.get_daily_crossing_stats(days_back=7)
-    weekly_df = db.get_weekly_crossing_stats()
-
-    # Venue-wide IN/OUT totals across all monitored entry/exit gates
-    agg_in = int(locs_df["total_in"].sum()) if not locs_df.empty else 0
-    agg_out = int(locs_df["total_out"].sum()) if not locs_df.empty else 0
-    agg_base = int(locs_df["baseline_occupancy"].sum()) if not locs_df.empty else 0
-    agg_crowd = max(0, agg_base + agg_in - agg_out)
-    agg_max_cap = max(1, int(locs_df["max_capacity"].sum())) if not locs_df.empty else 100
-    agg_occ_pct = round((agg_crowd / float(agg_max_cap)) * 100.0, 1)
-    agg_dens_lvl, agg_dens_col = classify_density_level(agg_occ_pct)
-
-    peak_hr_lbl = "--"
-    peak_hr_cnt = 0
-    if not hourly_df.empty and int(hourly_df["entries"].max()) > 0:
-        p_row = hourly_df.loc[hourly_df["entries"].idxmax()]
-        peak_hr_lbl = str(p_row["hour_label"])
-        peak_hr_cnt = int(p_row["entries"])
-
-    online_cams = int((locs_df["camera_status"].isin(["ONLINE", "READY"])).sum()) if not locs_df.empty else 0
-
-    # Emergency / Overcrowding Warning Banner
-    if not locs_df.empty:
-        crit_locs = locs_df[(locs_df["current_crowd"] / locs_df["max_capacity"].clip(lower=1) * 100.0) >= 90.0]
-        high_locs = locs_df[
-            ((locs_df["current_crowd"] / locs_df["max_capacity"].clip(lower=1) * 100.0) >= 70.0)
-            & ((locs_df["current_crowd"] / locs_df["max_capacity"].clip(lower=1) * 100.0) < 90.0)
-        ]
-        if not crit_locs.empty:
-            names = ", ".join(crit_locs["name"].tolist())
-            st.markdown(
-                f"""
-                <div class="cp-rec-card" style="--accent:#EF4444; background:rgba(239,68,68,0.14); border-color:#EF4444;">
-                  <strong style="color:#EF4444;">🚨 EMERGENCY CAPACITY WARNING:</strong>
-                  <span style="color:#F8FAFC;"> Critical crowding (≥90% max capacity) detected at <strong>{names}</strong>! Halt new entries and open alternate exits immediately.</span>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        elif not high_locs.empty:
-            names = ", ".join(high_locs["name"].tolist())
-            st.markdown(
-                f"""
-                <div class="cp-rec-card" style="--accent:#F97316; background:rgba(249,115,22,0.12); border-color:#F97316;">
-                  <strong style="color:#F97316;">⚠️ HIGH DENSITY ALERT:</strong>
-                  <span style="color:#F8FAFC;"> Approaching capacity limit (70–89%) at <strong>{names}</strong>. Prepare diversion marshals.</span>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-    # Top 6 Admin KPI Cards
-    pk1, pk2, pk3, pk4, pk5, pk6 = st.columns(6)
-    pk1.markdown(kpi_card("Crowd Now", f"{agg_crowd}", f"Base {agg_base}+IN−OUT", "#00E5FF"), unsafe_allow_html=True)
-    pk2.markdown(kpi_card("Entries (IN)", f"{agg_in}", "Total entered", "#10B981"), unsafe_allow_html=True)
-    pk3.markdown(kpi_card("Exits (OUT)", f"{agg_out}", "Total exited", "#F97316"), unsafe_allow_html=True)
-    pk4.markdown(kpi_card("Density %", f"{agg_occ_pct:.0f}%", f"{agg_dens_lvl} · Cap {agg_max_cap}", agg_dens_col), unsafe_allow_html=True)
-    pk5.markdown(kpi_card("Peak Hour", peak_hr_lbl, f"{peak_hr_cnt}/hr", "#8B5CF6"), unsafe_allow_html=True)
-    pk6.markdown(
-        kpi_card(
-            "Cameras",
-            f"{online_cams}/{len(locs_df)}",
-            "Anonymous mode",
-            "#10B981" if online_cams > 0 else "#F59E0B",
-        ),
-        unsafe_allow_html=True,
-    )
-
-    st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
-
-    # Real-Time Camera / Video Counting Panel
-    st.markdown("### 🎥 Real-Time Camera / Video People Counting")
-    vc_cfg, vc_view = st.columns([1.05, 1.55])
-    with vc_cfg:
-        loc_ids = locs_df["location_id"].tolist() if not locs_df.empty else []
-        sel_lid = st.selectbox(
-            "Monitored Location / Gate",
-            loc_ids,
-            format_func=lambda x: f"{x} — {locs_df.loc[locs_df['location_id'] == x, 'name'].iloc[0]}",
-            key="cnt_sel_loc",
-        )
-        sel_loc = db.get_location(sel_lid) if sel_lid else None
-
-        cnt_src_type = st.radio(
-            "Input Feed",
-            ["Sample CCTV Video", "Upload Video File", "Live Webcam / RTSP"],
-            horizontal=True,
-            key="cnt_src_type",
-        )
-        cnt_video_path: Path | None = None
-        cnt_stream_src = ""
-        if cnt_src_type == "Sample CCTV Video":
-            s_files = sorted(SAMPLES_DIR.glob("*.mp4"))
-            default_s = next((i for i, p in enumerate(s_files) if "real_concourse" in p.name), 0)
-            if s_files:
-                cnt_video_path = st.selectbox(
-                    "Select Sample Clip",
-                    s_files,
-                    index=default_s,
-                    format_func=lambda p: p.stem.replace("_", " ").title(),
-                    key="cnt_sample_sel",
-                )
-        elif cnt_src_type == "Upload Video File":
-            up_cnt = st.file_uploader(
-                "Upload Gate Video (.mp4, .avi, .mov, .mkv)",
-                type=["mp4", "avi", "mov", "mkv"],
-                key="cnt_uploader",
-            )
-            if up_cnt is not None:
-                up_dst = UPLOADS_DIR / f"gate_{up_cnt.name}"
-                with open(up_dst, "wb") as f:
-                    f.write(up_cnt.getbuffer())
-                cnt_video_path = up_dst
-                st.success(f"Loaded `{up_cnt.name}`")
-        else:
-            cnt_stream_src = st.text_input("Webcam Index or RTSP / HTTP URL", value="0", key="cnt_rtsp_url")
-
-        lc1, lc2 = st.columns(2)
-        line_orient = lc1.selectbox(
-            "Line Orientation",
-            ["horizontal", "vertical"],
-            index=0 if (sel_loc and sel_loc["line_orientation"] == "horizontal") else 1,
-            key=f"cnt_orient_{sel_lid}",
-        )
-        line_pos = lc2.slider(
-            "Line Position",
-            0.20,
-            0.80,
-            float(sel_loc["line_pos"]) if sel_loc else 0.52,
-            0.02,
-            key=f"cnt_line_pos_{sel_lid}",
-        )
-        lc3, lc4 = st.columns(2)
-        invert_dir = lc3.checkbox(
-            "Swap IN / OUT",
-            value=bool(sel_loc["invert_direction"]) if sel_loc else False,
-            key=f"cnt_invert_{sel_lid}",
-        )
-        cnt_max_cap = lc4.number_input(
-            "Max Capacity",
-            min_value=5,
-            max_value=5000,
-            value=int(sel_loc["max_capacity"]) if sel_loc else 50,
-            step=5,
-            key=f"cnt_max_cap_{sel_lid}",
-        )
-
-        fc_a, fc_b, fc_c = st.columns(3)
-        cnt_skip = fc_a.selectbox("Frame Skip", [1, 2, 3, 5], index=1, key="cnt_skip")
-        cnt_max_f = fc_b.selectbox("Max Frames", [40, 80, 120, 200], index=1, key="cnt_maxf")
-        cnt_notify = fc_c.checkbox("Alert", value=True, key="cnt_notify", help="Push automatic capacity alerts to assigned zone coordinators.")
-
-        run_cnt_btn = st.button("▶ Run People Counting", type="primary", width="stretch", key="cnt_run_btn")
-
-    with vc_view:
-        if st.session_state.get("cnt_last_summary"):
-            st.success(st.session_state["cnt_last_summary"])
-        live_frame_ph = st.empty()
-        live_metrics_ph = st.empty()
-        if st.session_state.get("cnt_last_annotated") is not None:
-            live_frame_ph.image(
-                st.session_state["cnt_last_annotated"],
-                caption="Last Processed Gate Frame (YOLOv8n + ByteTrack Anonymous Counting)",
-                width="stretch",
-            )
-        else:
-            live_frame_ph.info("Configure a gate source on the left and click **▶ Run People Counting** to stream real-time anonymous IN/OUT counting.")
-
-        if st.session_state.get("cnt_export_mp4") and Path(st.session_state["cnt_export_mp4"]).exists():
-            ep = Path(st.session_state["cnt_export_mp4"])
-            st.video(str(ep))
-            with open(ep, "rb") as vf:
-                st.download_button(
-                    f"⬇️ Download Annotated H.264 Video ({ep.name})",
-                    data=vf.read(),
-                    file_name=ep.name,
-                    mime="video/mp4",
-                    key="cnt_dl_mp4",
-                )
-
-    if run_cnt_btn and sel_loc is not None:
-        source_arg = None
-        if cnt_src_type == "Live Webcam / RTSP":
-            source_arg = int(cnt_stream_src) if cnt_stream_src.strip().isdigit() else cnt_stream_src.strip()
-        elif cnt_video_path is not None:
-            source_arg = str(cnt_video_path)
-
-        if source_arg is None:
-            st.error("Please select or upload a video file first.")
-        else:
-            cap = cv2.VideoCapture(source_arg)
-            if not cap.isOpened():
-                st.error(f"Could not open video source `{source_arg}`. Try a bundled CCTV clip or uploaded MP4.")
-            else:
-                db.update_location_settings(
-                    sel_lid,
-                    max_capacity=int(cnt_max_cap),
-                    line_orientation=line_orient,
-                    line_pos=float(line_pos),
-                    invert_direction=invert_dir,
-                    baseline_occupancy=int(sel_loc["baseline_occupancy"]),
-                )
-                counter = BidirectionalPeopleCounter(
-                    location_id=sel_lid,
-                    location_name=sel_loc["name"],
-                    max_capacity=int(cnt_max_cap),
-                    zone_id=sel_loc["zone_id"],
-                    line_orientation=line_orient,
-                    line_pos=float(line_pos),
-                    invert_direction=invert_dir,
-                    baseline_occupancy=int(sel_loc["baseline_occupancy"]),
-                    db=db,
-                    coordinator_mgr=pipeline.coordinators,
-                    notify_coordinators=cnt_notify,
-                )
-                run_sid = f"cnt_{uuid.uuid4().hex[:7]}"
-                src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-                prog = st.progress(0.0, text="Running YOLOv8n + ByteTrack anonymous counting pipeline...")
-                exported_frames: list[np.ndarray] = []
-                processed = 0
-                raw_idx = 0
-                last_cf = None
-                while cap.isOpened() and processed < int(cnt_max_f):
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
-                    raw_idx += 1
-                    if raw_idx % int(cnt_skip) != 0:
-                        continue
-                    t_sec = raw_idx / max(1.0, src_fps)
-                    cf = counter.process_frame(
-                        frame,
-                        session_id=run_sid,
-                        elapsed_sec=t_sec,
-                        imgsz=640,
-                        log_to_db=True,
-                    )
-                    last_cf = cf
-                    exported_frames.append(cf.annotated_bgr)
-                    rgb = cv2.cvtColor(cf.annotated_bgr, cv2.COLOR_BGR2RGB)
-                    if processed % 2 == 0 or processed == int(cnt_max_f) - 1:
-                        live_frame_ph.image(
-                            rgb,
-                            caption=f"{sel_loc['name']} • Frame {raw_idx} • IN {cf.total_in} | OUT {cf.total_out} | CURRENT {cf.current_crowd}/{cf.max_capacity} ({cf.density_level})",
-                            width="stretch",
-                        )
-                        live_metrics_ph.markdown(
-                            f"**Live Tally:** `IN: {cf.total_in}` &nbsp;|&nbsp; `OUT: {cf.total_out}` &nbsp;|&nbsp; "
-                            f"`Current Crowd: {cf.current_crowd}` &nbsp;|&nbsp; `Occupancy: {cf.occupancy_pct:.0f}% ({cf.density_level})`"
-                        )
-                    if cf.capacity_alert_triggered:
-                        st.toast(cf.capacity_alert_triggered)
-                    processed += 1
-                    prog.progress(processed / float(cnt_max_f), text=f"Frame {processed}/{cnt_max_f} • IN {cf.total_in} | OUT {cf.total_out} | Active {cf.active_people}")
-
-                cap.release()
-                prog.empty()
-                if exported_frames:
-                    out_mp4 = OUTPUTS_DIR / f"counted_{sel_lid}_{int(time.time())}.mp4"
-                    encode_frames_h264(exported_frames, out_mp4, fps=max(6.0, src_fps / float(cnt_skip)))
-                    st.session_state["cnt_export_mp4"] = str(out_mp4)
-                    st.session_state["cnt_last_annotated"] = cv2.cvtColor(exported_frames[-1], cv2.COLOR_BGR2RGB)
-                if last_cf is not None:
-                    st.session_state["cnt_last_summary"] = (
-                        f"Finished **{processed} frames** on `{sel_loc['name']}` — "
-                        f"IN: **{last_cf.total_in}**, OUT: **{last_cf.total_out}**, "
-                        f"Current Crowd: **{last_cf.current_crowd}/{last_cf.max_capacity}** (`{last_cf.density_level}`)."
-                    )
-                st.rerun()
-
-    st.markdown("---")
-
-    # Multi-Location Capacity Matrix & Add New Gate
-    st.markdown("### 🚪 Multi-Location Entry / Exit Gates & Capacity")
-    gl1, gl2 = st.columns([1.45, 1.0])
-    with gl1:
-        st.plotly_chart(plot_location_occupancy_bars(locs_df), width="stretch")
-        if not locs_df.empty:
-            st.dataframe(
-                locs_df[["location_id", "name", "zone_id", "camera_status", "total_in", "total_out", "baseline_occupancy", "current_crowd", "max_capacity"]],
-                width="stretch",
-                hide_index=True,
-            )
-    with gl2:
-        with st.form("add_location_form", clear_on_submit=True):
-            st.markdown("**Add New Entry / Exit Location**")
-            nl_name = st.text_input("Location / Gate Name", placeholder="e.g. West Auditorium Entry")
-            nc1, nc2 = st.columns(2)
-            nl_zone = nc1.selectbox("Linked Zone (for alerts)", [z.zone_id for z in venue.zones], key="nl_zone")
-            nl_cap = nc2.number_input("Max Capacity", min_value=5, max_value=10000, value=60, step=5, key="nl_cap")
-            nl_base = st.number_input("Starting Crowd Inside", min_value=0, max_value=5000, value=0, step=1, key="nl_base")
-            if st.form_submit_button("➕ Add Gate Location", type="primary", width="stretch"):
-                if not nl_name.strip():
-                    st.error("Please enter a gate/location name.")
-                else:
-                    new_lid = f"LOC-{uuid.uuid4().hex[:4].upper()}"
-                    db.upsert_location(
-                        {
-                            "location_id": new_lid,
-                            "name": nl_name.strip(),
-                            "zone_id": nl_zone,
-                            "max_capacity": int(nl_cap),
-                            "baseline_occupancy": int(nl_base),
-                            "camera_status": "READY",
-                        }
-                    )
-                    st.success(f"Added `{new_lid}` — **{nl_name.strip()}** (Cap: {int(nl_cap)}).")
-                    st.rerun()
-
-        if sel_loc is not None:
-            rc_a, rc_b = st.columns(2)
-            if rc_a.button("🔄 Reset Counts", width="stretch", help=f"Reset IN/OUT counts for {sel_loc['name']}"):
-                db.reset_location_counts(sel_lid)
-                st.toast(f"Reset IN/OUT counts for {sel_loc['name']}.")
-                st.rerun()
-            if rc_b.button("🗑️ Remove Gate", width="stretch", disabled=(len(locs_df) <= 1), help=f"Remove {sel_loc['name']}"):
-                db.delete_location(sel_lid)
-                st.rerun()
-
-    st.markdown("---")
-
-    # Hourly / Daily / Weekly Crowd Analytics & Peak Hours
-    st.markdown("### 📊 Hourly, Daily & Weekly Crowd-Count Analytics")
-    at_hr, at_day, at_wk = st.tabs(["Hourly (24h)", "Daily (7 Days)", "Weekly"])
-    with at_hr:
-        ac1, ac2 = st.columns([1.25, 1.0])
-        ac1.plotly_chart(plot_inout_analytics(hourly_df, "hour_label", "Hourly Entries vs. Exits & Net Crowd", show_curve=True), width="stretch")
-        ac2.plotly_chart(plot_peak_hours_bars(hourly_df), width="stretch")
-    with at_day:
-        st.plotly_chart(plot_inout_analytics(daily_df, "date", "Daily Entries vs. Exits (Last 7 Days)", show_curve=False), width="stretch")
-    with at_wk:
-        st.plotly_chart(plot_inout_analytics(weekly_df, "week", "Weekly Entries vs. Exits Trend", show_curve=False), width="stretch")
-
-    cross_log = db.get_crossing_events(limit=100)
-    if not cross_log.empty:
-        with st.expander("Recent IN / OUT Crossing Event Log & CSV Export", expanded=False):
-            st.dataframe(cross_log[["event_ts", "location_id", "gate_name", "track_id", "direction", "person_label", "is_seed"]].head(40), width="stretch", hide_index=True)
-            st.download_button(
-                "⬇️ Export Crossing Events (CSV)",
-                data=cross_log.to_csv(index=False).encode("utf-8"),
-                file_name="crowdpulse_inout_crossings.csv",
-                mime="text/csv",
-                key="dl_cross_csv",
-            )
-    if not hourly_df.empty and "entries" in hourly_df.columns:
-        _ent = hourly_df["entries"].astype(float)
-        _mu = float(_ent.mean())
-        _sd = float(_ent.std()) if len(_ent) > 1 else 0.0
-        _anoms = hourly_df[_ent > (_mu + 1.8 * max(1.0, _sd))]
-        if not _anoms.empty:
-            _pk_lbls = ", ".join(str(x) for x in _anoms["hour_label"].head(4).tolist())
-            st.warning(f"⚡ **Unusual Entry Pattern Detected:** Significant entry spike(s) above baseline (`>{_mu + 1.8 * max(1.0, _sd):.0f}` entries/hr) at **{_pk_lbls}**.")
-        st.download_button(
-            "⬇️ Export Hourly Flow Summary (CSV)",
-            data=hourly_df.to_csv(index=False).encode("utf-8"),
-            file_name="crowdpulse_hourly_flow_summary.csv",
-            mime="text/csv",
-            key="dl_hourly_csv",
-        )
-
-    st.markdown("---")
-
-    # Real-Time Capacity Safety Alerts Log
-    ca_h1, ca_h2 = st.columns([3.0, 1.0])
-    ca_h1.markdown(f"### 🚨 Capacity Safety Alerts ({len(unacked_cap_df)} active)")
-    if ca_h2.button("✅ ACK All Capacity Alerts", width="stretch", disabled=unacked_cap_df.empty):
-        db.acknowledge_all_capacity_alerts()
-        st.rerun()
-
-    if cap_alerts_df.empty:
-        st.info("No capacity breach alerts triggered yet. Breaches fire automatically when any location reaches ≥70% (HIGH) or ≥90% (CRITICAL).")
-    else:
-        for _, cr in cap_alerts_df.head(10).iterrows():
-            col = "#EF4444" if cr["density_level"] == "CRITICAL" else ("#F97316" if cr["density_level"] == "HIGH" else "#10B981")
-            st.markdown(
-                f"""
-                <div class="cp-rec-card" style="--accent:{col}; padding:10px 14px; margin-bottom:6px;">
-                  <div class="cp-rec-head">
-                    <div>
-                      <span class="cp-badge" style="background:{col}22;color:{col};border:1px solid {col}66;">{cr['density_level']}</span>
-                      &nbsp;<strong>{cr['location_name']} ({cr['location_id']})</strong>
-                    </div>
-                    <span style="font-size:0.74rem;color:{'#10B981' if cr['acknowledged'] else '#FBBF24'};font-family:'JetBrains Mono',monospace;">{'ACK' if cr['acknowledged'] else 'ACTIVE'}</span>
-                  </div>
-                  <div style="font-size:0.86rem;color:#E2E8F0;">{cr['message']}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-
 # =========================== TAB 4: SAFETY, OBJECTS & AI ASSISTANT ===========================
 with tab_safety:
     render_safety_hub_tab(

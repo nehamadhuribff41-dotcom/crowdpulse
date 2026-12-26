@@ -24,7 +24,6 @@ def build_status_payload(db: CrowdDatabase, data_mode: str = "DEMO_MODE") -> dic
     util_pct = round((occ / max(1, max_cap)) * 100.0, 1)
 
     em_df = db.get_emergency_incidents(status="ACTIVE", limit=20)
-    ab_df = db.get_abandoned_object_alerts(status="PENDING_REVIEW", limit=20)
     cam_df = db.get_camera_health_events(only_unresolved=True, limit=20)
 
     sessions = db.list_sessions(limit=1)
@@ -49,7 +48,6 @@ def build_status_payload(db: CrowdDatabase, data_mode: str = "DEMO_MODE") -> dic
         },
         "alerts": {
             "active_emergency_incidents": int(len(em_df)),
-            "pending_unattended_objects": int(len(ab_df)),
             "unresolved_offline_cameras": int(len(cam_df)),
         },
         "cameras": {

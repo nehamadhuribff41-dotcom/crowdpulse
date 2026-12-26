@@ -1,22 +1,17 @@
 # CrowdPulse — AI-Powered Predictive Crowd Intelligence & Disaster Prevention System
 
-CrowdPulse is a real-time crowd monitoring, disaster prevention, **automatic anonymous IN/OUT people counting**, **mobile field blind-spot reporting**, and **zone coordinator alerting** platform built with **Python, YOLOv8, ByteTrack, OpenCV, Scikit-Learn, NetworkX, Streamlit, Plotly, and SQLite**.
+CrowdPulse is a real-time crowd monitoring, disaster prevention, **Citizen's Eye blind-spot reporting**, and **zone coordinator alerting** platform built with **Python, YOLOv8, ByteTrack, OpenCV, Scikit-Learn, NetworkX, Streamlit, Plotly, and SQLite**.
 
-## Key Features (9 Interactive Tabs)
+## Key Features (8 Interactive Tabs)
 
-1. **📡 Live Command Center:** Real-time crowd detection & tracking (`YOLOv8n + ByteTrack`, `Overhead Blob`, `OpenCV MOG2`, or live simulation), Turbo KDE density heatmaps, Fruin LOS A–F grading, velocity vectors, motion trails, and zone risk HUD overlays.
-2. **📸 Mobile Field Camera:** Citizen/coordinator mobile blind-spot reporting (`?view=mobile`), live HTTPS camera capture, photo/video upload, anonymous person detection, density heatmap overlay, and automatic coordinator escalation.
-3. **👥 Automatic People Counter:**
-   - **Automatic Anonymous Bi-Directional IN/OUT Counting:** Virtual tripwire with hysteresis dead-band (`±10 px`), zero duplicate counts per track, and `Current Crowd = Baseline + Total Entries − Total Exits`.
-   - **Multi-Location Gates & Capacity Alerts:** `LOW` / `MEDIUM` / `HIGH` / `CRITICAL` density levels, emergency warning banner, and automatic coordinator notifications on breach.
-   - **Hourly / Daily / Weekly Analytics & Peak Crowd Hours:** Interactive Plotly charts + CSV export + browser-playable H.264 MP4 export.
-   - **100% Anonymous Privacy Mode:** Zero face detection, facial embeddings, or personal identity storage.
-4. **🤖 Safety, Objects & AI Assistant:** Abandoned object detection with human review, camera health alerts, unified incident feed, JSON API, and data-grounded emergency assistant.
-5. **📈 Predictive Risks & Alerts:** Short- and medium-horizon (`+5/+15/+30/+60m`) Ridge/RandomForest/GradientBoosting forecasts with confidence bands, risk decomposition radar, hysteresis-based alert log, and downloadable HTML/PDF incident reports.
-6. **🧭 Smart Routing & Actions:** `NetworkX` risk-weighted Dijkstra evacuation/diversion routing with live gate-closure simulation and prioritized action playbooks (`P1`/`P2`/`P3`).
-7. **📱 Zone Coordinators:** Register 2–8 coordinator devices per zone (`In-App Pager`, zero-key **ntfy** mobile push, `HTTP Webhook`, optional `SMS Gateway` / `Telegram`). Automatically sends targeted alerts on zone condition changes and **`ALL_CLEAR`** stand-down messages after warnings clear.
-8. **🧪 What-If Digital Twin:** Vectorized NumPy Helbing-inspired crowd dynamics simulator (100–10,000 pax) comparing Baseline vs. Mitigation strategies side-by-side.
-9. **🗂️ Historical Analytics:** Full SQLite session, zone metric, alert, and saved simulation archive with CSV export and crowd dataset benchmarks.
+1. **📡 Live Command Center:** Continuously streaming live zone monitoring with integrated **Camera, Zone, and Time Period** filters (dynamically updating KPIs, zone-cropped tactical feed, heatmap, risk bars, live/historical trajectory, and the live Zone Telemetry table), Turbo KDE density heatmaps, Fruin LOS A–F grading, velocity vectors, motion trails, and HUD overlays.
+2. **👁️ Citizen's Eye:** Zero-info mobile crowd safety scanner (`?view=citizen`) with GPS event geofencing, automatic blur/low-res enhancement, multi-scale ONNX person detection, full-frame **Free Space % vs Occupied %** Stampede Risk scoring, and safer exit directions.
+3. **🤖 AI Assistant & Camera Health:** Data-grounded emergency assistant, camera disconnect/health monitor, unified incident feed, and JSON telemetry snapshot API.
+4. **📈 Predictive Risks & Alerts:** Short- and medium-horizon (`+5/+15/+30/+60m`) Ridge/RandomForest/GradientBoosting forecasts with confidence bands, **Hourly / Daily / Weekly Crowd-Count Analytics & Peak Risk Hours**, risk decomposition radar, hysteresis-based alert log, and downloadable HTML/PDF incident reports.
+5. **🧭 Smart Routing & Actions:** `NetworkX` risk-weighted Dijkstra evacuation/diversion routing with live gate-closure simulation and prioritized action playbooks (`P1`/`P2`/`P3`).
+6. **📱 Zone Coordinators:** Register 2–8 coordinator devices per zone (`In-App Pager`, zero-key **ntfy** mobile push, `HTTP Webhook`, optional `SMS Gateway` / `Telegram`). Automatically sends targeted alerts on zone condition changes and **`ALL_CLEAR`** stand-down messages after warnings clear.
+7. **🧪 Routing Simulations:** Vectorized NumPy Helbing-inspired crowd dynamics simulator (100–10,000 pax) comparing Baseline vs. Mitigation routing strategies side-by-side.
+8. **🗂️ Historical Analytics:** Full SQLite session, zone metric, alert, and saved routing simulation archive with CSV export and crowd dataset benchmarks.
 
 ## Quick Start (Run Locally)
 

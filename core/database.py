@@ -229,24 +229,6 @@ class CrowdDatabase:
                     updated_at TEXT
                 );
 
-                CREATE TABLE IF NOT EXISTS abandoned_object_alerts (
-                    alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    camera_id TEXT NOT NULL,
-                    zone_id TEXT NOT NULL,
-                    object_category TEXT NOT NULL,
-                    track_id TEXT,
-                    stationary_sec REAL DEFAULT 0.0,
-                    unattended_sec REAL DEFAULT 0.0,
-                    nearest_person_px REAL DEFAULT 0.0,
-                    confidence REAL DEFAULT 0.0,
-                    status TEXT DEFAULT 'PENDING_REVIEW',
-                    review_note TEXT DEFAULT '',
-                    reviewed_by TEXT DEFAULT '',
-                    data_mode TEXT DEFAULT 'LIVE_DATA',
-                    detected_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
                 CREATE TABLE IF NOT EXISTS camera_health_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     camera_id TEXT NOT NULL,
@@ -333,7 +315,8 @@ class CrowdDatabase:
                     created_at TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_abandoned_status ON abandoned_object_alerts(status, detected_at DESC);
+                DROP INDEX IF EXISTS idx_abandoned_status;
+                DROP TABLE IF EXISTS abandoned_object_alerts;
                 CREATE INDEX IF NOT EXISTS idx_cam_health_status ON camera_health_events(camera_id, resolved, ts_iso DESC);
                 CREATE INDEX IF NOT EXISTS idx_blind_spot_zone_ts ON blind_spot_reports(zone_id, ts_iso DESC);
                 CREATE INDEX IF NOT EXISTS idx_mobile_cams_zone ON mobile_cameras(zone_id, active);
@@ -1454,67 +1437,6 @@ class CrowdDatabase:
             )
 
     # ------------------------------------------------------------------
-    # Abandoned / Unattended Object Alerts
-    # ------------------------------------------------------------------
-    def log_abandoned_object_alert(self, rec: dict[str, Any]) -> int:
-        ts = rec.get("detected_at") or datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO abandoned_object_alerts
-                (camera_id, zone_id, object_category, track_id, stationary_sec, unattended_sec,
-                 nearest_person_px, confidence, status, review_note, reviewed_by, data_mode, detected_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    str(rec["camera_id"]),
-                    str(rec.get("zone_id", "")),
-                    str(rec["object_category"]),
-                    str(rec.get("track_id", "")),
-                    float(rec.get("stationary_sec", 0.0)),
-                    float(rec.get("unattended_sec", 0.0)),
-                    float(rec.get("nearest_person_px", 0.0)),
-                    float(rec.get("confidence", 0.0)),
-                    str(rec.get("status", "PENDING_REVIEW")),
-                    str(rec.get("review_note", "Potentially unattended item — human verification required")),
-                    str(rec.get("reviewed_by", "")),
-                    str(rec.get("data_mode", "LIVE_DATA")),
-                    ts,
-                    ts,
-                ),
-            )
-            return int(cur.lastrowid or 0)
-
-    def get_abandoned_object_alerts(self, status: Optional[str] = None, limit: int = 80) -> pd.DataFrame:
-        sql = "SELECT * FROM abandoned_object_alerts"
-        params: list[Any] = []
-        if status and status != "ALL":
-            sql += " WHERE status = ?"
-            params.append(status)
-        sql += " ORDER BY alert_id DESC LIMIT ?"
-        params.append(int(limit))
-        with self._connect() as conn:
-            return pd.read_sql_query(sql, conn, params=params)
-
-    def update_abandoned_object_status(
-        self,
-        alert_id: int,
-        status: str,
-        review_note: str = "",
-        reviewed_by: str = "Security Operator",
-    ) -> None:
-        ts = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE abandoned_object_alerts
-                SET status = ?, review_note = ?, reviewed_by = ?, updated_at = ?
-                WHERE alert_id = ?
-                """,
-                (status.upper(), review_note.strip(), reviewed_by.strip(), ts, int(alert_id)),
-            )
-
-    # ------------------------------------------------------------------
     # Camera Health & Disconnection Alerts
     # ------------------------------------------------------------------
     def log_camera_health_event(
@@ -1562,6 +1484,40 @@ class CrowdDatabase:
                 (1 if resolved else 0, int(event_id)),
             )
 
+    def get_zone_history_window(
+        self,
+        zone_ids: Optional[list[str]] = None,
+        hours_back: float = 1.0,
+        limit: int = 300,
+    ) -> pd.DataFrame:
+        """Query historical zone risk and crowd counts filtered by zone IDs and time window."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(0.25, float(hours_back)))).isoformat()
+        clauses = ["ts_iso >= ?"]
+        params: list[Any] = [cutoff]
+        if zone_ids:
+            placeholders = ",".join("?" for _ in zone_ids)
+            clauses.append(f"zone_id IN ({placeholders})")
+            params.extend(zone_ids)
+        where = " AND ".join(clauses)
+        params.append(int(limit))
+        with self._connect() as conn:
+            df = pd.read_sql_query(
+                f"""
+                SELECT ts_iso, zone_id, zone_name, count, density_ppm2, risk_score,
+                       risk_level, crowd_pressure, mean_speed_mps, direction_entropy,
+                       anomaly_score, behavior_tag
+                FROM zone_metrics
+                WHERE {where}
+                ORDER BY ts_iso DESC
+                LIMIT ?
+                """,
+                conn,
+                params=params,
+            )
+        if not df.empty:
+            df = df.sort_values("ts_iso", ascending=True).reset_index(drop=True)
+        return df
+
     # ------------------------------------------------------------------
     # ML Prediction Model Run History
     # ------------------------------------------------------------------
@@ -1597,7 +1553,7 @@ class CrowdDatabase:
             )
 
     def get_unified_incident_records(self, limit: int = 120) -> pd.DataFrame:
-        """Merge emergency incidents, abandoned object alerts, and camera offline events into one timeline."""
+        """Merge emergency incidents and camera offline events into one timeline."""
         rows: list[dict[str, Any]] = []
         em_df = self.get_emergency_incidents(limit=limit)
         if not em_df.empty:
@@ -1612,21 +1568,6 @@ class CrowdDatabase:
                         "status": str(r.get("status", "ACTIVE")),
                         "data_mode": str(r.get("data_mode", "DEMO_MODE")),
                         "summary": str(r.get("recommended_response", ""))[:140],
-                    }
-                )
-        ab_df = self.get_abandoned_object_alerts(limit=limit)
-        if not ab_df.empty:
-            for _, r in ab_df.iterrows():
-                rows.append(
-                    {
-                        "timestamp": str(r.get("detected_at", "")),
-                        "category": "UNATTENDED_OBJECT",
-                        "type": str(r.get("object_category", "Item")),
-                        "location": f"{r.get('camera_id', '')} ({r.get('zone_id', '')})",
-                        "severity": "WARNING",
-                        "status": str(r.get("status", "PENDING_REVIEW")),
-                        "data_mode": str(r.get("data_mode", "DEMO_MODE")),
-                        "summary": f"Stationary {float(r.get('unattended_sec', 0)):.0f}s — {r.get('review_note', '')}"[:140],
                     }
                 )
         ch_df = self.get_camera_health_events(limit=limit)

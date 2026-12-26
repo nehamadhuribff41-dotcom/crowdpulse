@@ -1,15 +1,12 @@
-"""Streamlit UI module for Safety Hub: AI Emergency Assistant, Abandoned Object Detection, Camera Health & Unified Incidents."""
+"""Streamlit UI module for Safety Hub: AI Emergency Assistant, Camera Health & Unified Incidents."""
 
 from __future__ import annotations
 
 from typing import Any
 
-import cv2
-import numpy as np
 import pandas as pd
 import streamlit as st
 
-from core.abandoned_object import AbandonedObjectDetector, run_abandoned_bag_simulation
 from core.database import CrowdDatabase
 from core.emergency_assistant import AIEmergencyAssistant, compute_safety_score
 from core.routing import SmartCrowdRouter
@@ -45,7 +42,6 @@ def _render_assistant(
 
     locs_df = db.list_locations()
     em_df = db.get_emergency_incidents(status="ACTIVE", limit=30)
-    ab_df = db.get_abandoned_object_alerts(limit=40)
     cam_df = db.get_camera_health_events(only_unresolved=True, limit=30)
 
     router = SmartCrowdRouter(venue)
@@ -54,13 +50,11 @@ def _render_assistant(
     overall_risk = float(last_res.summary["overall_risk"])
     s_score, s_lbl, s_col = compute_safety_score(overall_risk)
 
-    k1, k2, k3, k4 = st.columns(4)
+    k1, k2, k3 = st.columns(3)
     k1.markdown(kpi_card("Safety Score", f"{s_score:.0f}/100", f"{s_lbl} (risk {overall_risk:.0f})", s_col), unsafe_allow_html=True)
     k2.markdown(kpi_card("Active Emergencies", f"{len(em_df)}", "Emergency detector", "#EF4444" if not em_df.empty else "#10B981"), unsafe_allow_html=True)
-    pend_ab = int((ab_df["status"] == "PENDING_REVIEW").sum()) if not ab_df.empty else 0
-    k3.markdown(kpi_card("Unattended Items", f"{pend_ab}", "Awaiting human review", "#F97316" if pend_ab > 0 else "#10B981"), unsafe_allow_html=True)
     off_cams = int((cam_df["status"] == "OFFLINE").sum()) if not cam_df.empty else 0
-    k4.markdown(kpi_card("Offline Cameras", f"{off_cams}", "Unresolved disconnect alerts", "#EF4444" if off_cams > 0 else "#10B981"), unsafe_allow_html=True)
+    k3.markdown(kpi_card("Offline Cameras", f"{off_cams}", "Unresolved disconnect alerts", "#EF4444" if off_cams > 0 else "#10B981"), unsafe_allow_html=True)
 
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
     assistant = AIEmergencyAssistant()
@@ -94,7 +88,6 @@ def _render_assistant(
             evac_plan=evac_plan,
             locations_df=locs_df,
             active_incidents_df=em_df,
-            abandoned_df=ab_df,
             camera_health_df=cam_df,
             overall_risk=overall_risk,
             data_mode=data_mode,
@@ -112,7 +105,6 @@ def _render_assistant(
             evac_plan=evac_plan,
             locations_df=locs_df,
             active_incidents_df=em_df,
-            abandoned_df=ab_df,
             camera_health_df=cam_df,
             overall_risk=overall_risk,
             data_mode=data_mode,
@@ -127,80 +119,6 @@ def _render_assistant(
             st.markdown(f"<span style='font-size:0.78rem;color:{accent};font-weight:700;'>Q: {rep.question}</span>", unsafe_allow_html=True)
             st.markdown(rep.answer_markdown)
             st.caption(f"Sources: `{', '.join(rep.sources_used)}` • Provenance: `{rep.data_provenance}`")
-
-
-def _render_abandoned_objects(db: CrowdDatabase, venue: Any) -> None:
-    st.markdown("#### Abandoned / Unattended Object Detection")
-    st.caption(
-        "Detects stationary bags, backpacks, suitcases, or items left beyond a configurable dwell threshold away from people. "
-        "**Human-in-the-loop safety rule:** objects are never auto-labeled as dangerous — security staff verify every alert."
-    )
-
-    c1, c2 = st.columns([1.05, 1.55])
-    with c1:
-        zone_opts = [z.zone_id for z in venue.zones]
-        cam_id = st.selectbox("Camera ID", ["CAM-GATE-N", "CAM-STAGE-Z2", "CAM-PLAZA-Z5", "CAM-EXIT-E"], key="ab_cam")
-        zone_id = st.selectbox("Zone ID", zone_opts, index=0, key="ab_zone")
-        dwell_s = st.slider("Unattended Dwell Threshold (s)", 5, 60, 10, 1, key="ab_dwell")
-        owner_r = st.slider("Owner Proximity Radius (px)", 40, 160, 95, 5, key="ab_radius")
-
-        sim_btn = st.button("▶ Run Simulated CCTV Unattended-Bag Demo", type="primary", width="stretch", key="ab_sim_btn")
-        up_img = st.file_uploader("Or Scan Uploaded CCTV Frame (.jpg/.png)", type=["jpg", "jpeg", "png"], key="ab_up")
-        scan_btn = st.button("Scan Uploaded Frame", width="stretch", disabled=(up_img is None), key="ab_scan_btn")
-
-    if sim_btn:
-        results, new_alerts = run_abandoned_bag_simulation(
-            db=db,
-            camera_id=cam_id,
-            zone_id=zone_id,
-            dwell_threshold_sec=float(dwell_s),
-            owner_radius_px=float(owner_r),
-            log_to_db=True,
-        )
-        st.session_state["ab_last_result"] = results[-1]
-        st.session_state["ab_last_note"] = f"SIMULATED CCTV walkthrough (18 frames, 25.5s) • New alerts logged: {len(new_alerts)}"
-        st.rerun()
-
-    if scan_btn and up_img is not None:
-        buf = np.frombuffer(up_img.getvalue(), dtype=np.uint8)
-        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-        if frame is not None:
-            det = AbandonedObjectDetector(db=db, dwell_threshold_sec=float(dwell_s), owner_radius_px=float(owner_r))
-            # Prime background model and evaluate uploaded image honestly as single-frame LIVE scan
-            det.process_frame(frame, elapsed_sec=0.0, camera_id=cam_id, zone_id=zone_id, data_mode="LIVE_DATA", log_to_db=False)
-            res = det.process_frame(frame, elapsed_sec=float(dwell_s) + 1.0, camera_id=cam_id, zone_id=zone_id, data_mode="LIVE_DATA", log_to_db=False)
-            st.session_state["ab_last_result"] = res
-            st.session_state["ab_last_note"] = f"LIVE uploaded frame scan ({res.backend_used}) — note: multi-frame video is required to measure real stationary dwell time."
-
-    with c2:
-        ab_res = st.session_state.get("ab_last_result")
-        if ab_res is not None:
-            rgb = cv2.cvtColor(ab_res.annotated_bgr, cv2.COLOR_BGR2RGB)
-            st.image(rgb, caption=st.session_state.get("ab_last_note", ""), width="stretch")
-        else:
-            st.info("Click **Run Simulated CCTV Unattended-Bag Demo** to watch a passenger leave a backpack, walk away, and trigger a human-review alert logged to SQLite.")
-
-    st.markdown("---")
-    st.markdown("##### Security Verification Queue & Incident History")
-    st_filter = st.selectbox("Filter by Review Status", ["ALL", "PENDING_REVIEW", "VERIFIED", "RESOLVED", "FALSE_POSITIVE"], key="ab_status_f")
-    ab_df = db.get_abandoned_object_alerts(status=st_filter, limit=40)
-    if ab_df.empty:
-        st.info("No unattended object alerts recorded yet.")
-        return
-
-    st.dataframe(
-        ab_df[["alert_id", "detected_at", "camera_id", "zone_id", "object_category", "unattended_sec", "nearest_person_px", "status", "data_mode", "review_note"]],
-        width="stretch",
-        hide_index=True,
-    )
-    rc1, rc2, rc3, rc4 = st.columns([0.9, 1.1, 1.4, 1.0])
-    pick_id = rc1.selectbox("Alert ID", ab_df["alert_id"].tolist(), key="ab_pick_id")
-    new_st = rc2.selectbox("Set Status", ["VERIFIED", "RESOLVED", "FALSE_POSITIVE", "PENDING_REVIEW"], key="ab_new_st")
-    note = rc3.text_input("Operator Verification Note", placeholder="e.g., Owner returned / cleared by guard", key="ab_note")
-    if rc4.button("Update Alert", type="primary", width="stretch", key="ab_upd_btn"):
-        db.update_abandoned_object_status(int(pick_id), new_st, review_note=note or f"Marked {new_st} by security staff")
-        st.toast(f"Alert #{pick_id} updated to {new_st}.")
-        st.rerun()
 
 
 def _render_camera_health(db: CrowdDatabase, venue: Any) -> None:
@@ -259,14 +177,14 @@ def _render_camera_health(db: CrowdDatabase, venue: Any) -> None:
 
 def _render_unified_incidents_and_api(db: CrowdDatabase, data_mode: str) -> None:
     st.markdown("#### Unified Incident Timeline & Telemetry API")
-    st.caption("Consolidates Emergency Incidents, Unattended Object Alerts, and Camera Health Events into one exportable audit timeline.")
+    st.caption("Consolidates Emergency Incidents and Camera Health Events into one exportable audit timeline.")
 
     uni_df = db.get_unified_incident_records(limit=120)
     if uni_df.empty:
         st.info("No incident events logged across subsystems yet.")
     else:
         f1, f2 = st.columns(2)
-        cat_f = f1.selectbox("Category Filter", ["ALL", "EMERGENCY", "UNATTENDED_OBJECT", "CAMERA_HEALTH"], key="uni_cat")
+        cat_f = f1.selectbox("Category Filter", ["ALL", "EMERGENCY", "CAMERA_HEALTH"], key="uni_cat")
         sev_f = f2.selectbox("Severity Filter", ["ALL", "CRITICAL", "HIGH", "WARNING", "INFO"], key="uni_sev")
         disp = uni_df.copy()
         if cat_f != "ALL":
@@ -303,20 +221,17 @@ def render_safety_hub_tab(
     data_mode: str,
     closed_zones: set[str],
 ) -> None:
-    """Render the unified AI Assistant, Abandoned Object Detection, Camera Health & Incidents tab."""
-    st.subheader("AI Emergency Assistant, Unattended Objects & Camera Health")
-    st_asst, st_obj, st_cam, st_uni = st.tabs(
+    """Render the unified AI Assistant, Camera Health & Incidents tab."""
+    st.subheader("AI Emergency Assistant & Camera Health")
+    st_asst, st_cam, st_uni = st.tabs(
         [
             "🤖 AI Emergency Assistant",
-            "🎒 Abandoned Object Detection",
             "📷 Camera Health Monitor",
             "📋 Unified Incidents & API",
         ]
     )
     with st_asst:
         _render_assistant(db, venue, last_res, pred_report, data_mode, closed_zones)
-    with st_obj:
-        _render_abandoned_objects(db, venue)
     with st_cam:
         _render_camera_health(db, venue)
     with st_uni:
