@@ -51,6 +51,9 @@ vendor/**/__pycache__/
 data/outputs/*.mp4
 data/outputs/counted_*.mp4
 
-# Exclude large raw CCTV sample clips to keep upload fast and compact
+# Exclude unused sample clips to keep upload fast and comfortably under 250 MiB limit
+# (keeps drive_live_feed.mp4 and real_concourse_cctv.mp4 live on Cloud Run)
 data/samples/counterflow_bottleneck.mp4
 data/samples/railway_footbridge_rush.mp4
+data/samples/festival_stage_surge.mp4
+data/samples/real_street_cctv.mp4
