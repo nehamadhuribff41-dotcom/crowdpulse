@@ -711,4 +711,57 @@ def test_mobile_field_camera_and_blind_spot_reports(tmp_path: Path) -> None:
     assert db.list_mobile_cameras().empty
 
 
+def test_calibrated_risk_levels_and_all_zones_active() -> None:
+    from config.settings import (
+        DEFAULT_CRITICAL_THRESHOLD,
+        DEFAULT_WARNING_THRESHOLD,
+        DEFAULT_WATCH_THRESHOLD,
+        get_risk_level,
+    )
+    from core.density import ZoneDensity
+    from core.movement import ZoneMovement
+    from core.risk_engine import RiskEngine
 
+    # Default thresholds match RISK_BANDS exactly
+    assert (DEFAULT_WATCH_THRESHOLD, DEFAULT_WARNING_THRESHOLD, DEFAULT_CRITICAL_THRESHOLD) == (35.0, 60.0, 80.0)
+    assert get_risk_level(30, watch_threshold=28, warning_threshold=55, critical_threshold=75)[0] == "WATCH"
+    assert get_risk_level(56, watch_threshold=28, warning_threshold=55, critical_threshold=75)[0] == "WARNING"
+    assert get_risk_level(76, watch_threshold=28, warning_threshold=55, critical_threshold=75)[0] == "CRITICAL"
+
+    # Sparse zone (0.3 p/m2) with noisy counter-flow must stay SAFE and below denser zone (1.0 p/m2)
+    eng = RiskEngine()
+    sparse_d = ZoneDensity("Z5", "Central Plaza", 5, 4.0, 30.0, 0.30, 0.11, "A", "Free Flow", "#10B981", False, False)
+    noisy_m = ZoneMovement("Z5", 1.2, 0.5, 45.0, 0.90, 3.2, 0.85, 0.0, 1.4, 1.8, 0.70, True, "COUNTER-FLOW")
+    busy_d = ZoneDensity("Z3", "East VIP Exit", 14, 16.8, 24.0, 1.60, 0.40, "D", "Severely Restricted", "#F59E0B", True, False)
+    calm_m = ZoneMovement("Z3", 0.8, 0.2, 90.0, 0.40, 1.2, 0.30, 0.25, 0.7, 0.5, 0.15, False, "NORMAL")
+    rep_sparse = eng.assess_zone(sparse_d, noisy_m, timestamp=1.0)
+    rep_busy = eng.assess_zone(busy_d, calm_m, timestamp=1.0)
+    assert rep_sparse.risk_level == "SAFE"
+    assert rep_sparse.risk_score < rep_busy.risk_score
+    assert rep_busy.risk_level in {"WATCH", "WARNING"}
+
+    # Physical crush floor escalates LOS F cleanly to CRITICAL
+    crush_d = ZoneDensity("Z1", "Main Gate", 60, 75.0, 26.0, 4.10, 1.58, "F", "Critical Crush Risk", "#EF4444", False, True)
+    rep_crush = eng.assess_zone(crush_d, calm_m, timestamp=1.0)
+    assert rep_crush.risk_level == "CRITICAL"
+
+    # All 6 zones stay actively populated across rotating waves (no Z2-only monopoly)
+    venue = get_venue_presets()["festival_plaza"]
+    for scen in ("festival_surge", "railway_rush"):
+        sim = CrowdSimulator(venue=venue, params=SimulationParams(scenario=scen, n_agents=135, seed=7))
+        zone_totals = {z.zone_id: 0 for z in venue.zones}
+        focus_seen = set()
+        for _ in range(90):
+            _, agents = sim.step(dt=0.8)
+            focus_seen.update(sim._active_focus_zones())
+            for ag in agents:
+                nx, ny = ag["x"] / FRAME_WIDTH, ag["y"] / FRAME_HEIGHT
+                for z in venue.zones:
+                    if z.contains_norm(nx, ny):
+                        zone_totals[z.zone_id] += 1
+                        break
+        assert len(focus_seen) == 6, f"{scen}: expected all 6 zones to take turns as focus, got {focus_seen}"
+        min_share = min(zone_totals.values()) / max(1, sum(zone_totals.values()))
+        max_share = max(zone_totals.values()) / max(1, sum(zone_totals.values()))
+        assert min_share > 0.08, f"{scen}: under-utilized zone detected: {zone_totals}"
+        assert max_share < 0.30, f"{scen}: single-zone monopoly detected: {zone_totals}"

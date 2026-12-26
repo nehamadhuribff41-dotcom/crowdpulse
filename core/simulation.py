@@ -88,11 +88,11 @@ class CrowdSimulator:
         cv2.rectangle(bg, (mid_x1 - 5, mid_y - bar_len // 2), (mid_x1 + 5, mid_y + bar_len // 2), (62, 74, 92), -1)
         cv2.rectangle(bg, (mid_x2 - 5, mid_y - bar_len // 2), (mid_x2 + 5, mid_y + bar_len // 2), (62, 74, 92), -1)
 
-        # Slight ambient spotlight vignette at central hotspot zone
+        # Subtle balanced ambient venue lighting across all zones (no Z2-only spotlight bias)
         yy, xx = np.mgrid[0 : self.height, 0 : self.width]
-        cx, cy = self.width * 0.5, self.height * 0.32
-        dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-        glow = np.clip(1.0 - dist / (self.width * 0.55), 0.0, 1.0) * 18.0
+        cx, cy = self.width * 0.5, self.height * 0.5
+        dist = np.sqrt(((xx - cx) / max(1.0, self.width * 0.6)) ** 2 + ((yy - cy) / max(1.0, self.height * 0.6)) ** 2)
+        glow = np.clip(1.0 - dist, 0.0, 1.0) * 12.0
         bg = np.clip(bg.astype(np.float32) + glow[..., None], 0, 255).astype(np.uint8)
         return bg
 
@@ -135,6 +135,18 @@ class CrowdSimulator:
 
         self.targets = np.array([self._pick_target(i) for i in range(n)], dtype=np.float32)
 
+    def _active_focus_zones(self) -> list[str]:
+        """Return rotating pair of active surge zones across ALL non-closed venue zones."""
+        closed = set(self.params.closed_exit_ids)
+        open_zones = [z.zone_id for z in self.venue.zones if z.zone_id not in closed]
+        if not open_zones:
+            return [self.venue.zones[0].zone_id]
+        # Shift primary & secondary wave zones continuously over time so EVERY zone gets active crowd waves
+        phase = int(self.time_sec // 12.0) % len(open_zones)
+        primary = open_zones[phase]
+        secondary = open_zones[(phase + max(1, len(open_zones) // 2)) % len(open_zones)]
+        return [primary, secondary] if secondary != primary else [primary]
+
     def _zone_center_px(self, zone_id: str) -> tuple[float, float]:
         z = self.venue.zone_map().get(zone_id) or self.venue.zones[0]
         cx, cy = z.center_norm()
@@ -145,31 +157,33 @@ class CrowdSimulator:
 
     def _pick_target(self, idx: int) -> tuple[float, float]:
         closed = set(self.params.closed_exit_ids)
-        # Diversion shifts a fraction of agents away from the hotspot (Z2)
+        open_zones = [z.zone_id for z in self.venue.zones if z.zone_id not in closed]
+        focus = self._active_focus_zones()
+
+        # Diversion spreads crowd from active hotspots into open lower-density zones
         if self.rng.random() < self.params.diversion_pct:
-            safe_candidates = [z.zone_id for z in self.venue.zones if z.zone_id in {"Z4", "Z6", "Z3"} and z.zone_id not in closed]
-            if self.params.open_emergency_exit and "Z6" not in closed:
-                safe_candidates.append("Z6")
-            if safe_candidates:
-                return self._zone_center_px(str(self.rng.choice(safe_candidates)))
+            alt_exits = [z.zone_id for z in self.venue.zones if z.zone_id not in closed and z.zone_id not in focus]
+            if self.params.open_emergency_exit:
+                alt_exits.extend([z.zone_id for z in self.venue.zones if z.is_exit and z.zone_id not in closed])
+            if alt_exits:
+                return self._zone_center_px(str(self.rng.choice(alt_exits)))
 
         sc = self.params.scenario
         if sc == "festival_surge":
-            # Heavy pull toward Z2 (Stage Front) unless diverted
-            if self.rng.random() < 0.56:
-                return (
-                    float(self.width * 0.50 + self.rng.uniform(-85, 85)),
-                    float(self.height * 0.24 + self.rng.uniform(-55, 55)),
-                )
-            alt = [z.zone_id for z in self.venue.zones if z.zone_id not in closed]
-            return self._zone_center_px(str(self.rng.choice(alt or ["Z5"])))
+            # Balanced multi-zone activity: ~34% toward rotating focus pair, ~66% spread across all zones
+            if self.rng.random() < 0.34:
+                return self._zone_center_px(str(self.rng.choice(focus)))
+            return self._zone_center_px(str(self.rng.choice(open_zones or ["Z5"])))
 
         if sc == "railway_rush":
-            # Agents converge on Z2 (Footbridge Entry) -> Z3 (Platform 1-2 Stairs)
-            if self.rng.random() < 0.52 and "Z2" not in closed:
-                return self._zone_center_px("Z2")
-            exits = [z.zone_id for z in self.venue.zones if z.is_exit and z.zone_id not in closed]
-            return self._zone_center_px(str(self.rng.choice(exits or ["Z5"])))
+            # Rush pulses flow across entry gates, bridges, concourse AND platform exits (all zones active)
+            entries_and_hubs = [
+                z.zone_id for z in self.venue.zones
+                if (z.is_entry or z.is_exit or z.zone_id in focus) and z.zone_id not in closed
+            ]
+            if self.rng.random() < 0.42 and entries_and_hubs:
+                return self._zone_center_px(str(self.rng.choice(entries_and_hubs)))
+            return self._zone_center_px(str(self.rng.choice(open_zones or ["Z5"])))
 
         if sc == "counterflow_clash":
             if self.groups[idx] == 0:
@@ -179,12 +193,11 @@ class CrowdSimulator:
         if sc == "stadium_evac":
             exits = [z.zone_id for z in self.venue.zones if z.is_exit and z.zone_id not in closed]
             if self.params.open_emergency_exit:
-                exits.extend(["Z6", "Z4"])
-            return self._zone_center_px(str(self.rng.choice(exits or ["Z4"])))
+                exits.extend([z.zone_id for z in self.venue.zones if z.is_exit and z.zone_id not in closed])
+            return self._zone_center_px(str(self.rng.choice(exits or open_zones or ["Z4"])))
 
-        # Normal balanced flow
-        candidates = [z.zone_id for z in self.venue.zones if z.zone_id not in closed]
-        return self._zone_center_px(str(self.rng.choice(candidates or ["Z5"])))
+        # Normal balanced flow across every zone
+        return self._zone_center_px(str(self.rng.choice(open_zones or ["Z5"])))
 
     def step(self, dt: float = 0.20) -> tuple[np.ndarray, list[dict]]:
         """Advance social-force simulation by dt seconds and return (frame_bgr, agents)."""
@@ -209,9 +222,9 @@ class CrowdSimulator:
                 self.positions[i, 0] = 26.0 if self.groups[i] == 0 else self.width - 26.0
                 self.positions[i, 1] = float(self.rng.uniform(self.height * 0.16, self.height * 0.84))
             elif self.params.scenario == "stadium_evac":
-                # Respawn at North Tunnel / Inner Concourse to maintain egress pressure
-                self.positions[i, 0] = float(self.rng.uniform(self.width * 0.36, self.width * 0.64))
-                self.positions[i, 1] = float(self.rng.uniform(self.height * 0.12, self.height * 0.72))
+                # Respawn broadly across interior zones so every egress route stays loaded
+                self.positions[i, 0] = float(self.rng.uniform(self.width * 0.18, self.width * 0.82))
+                self.positions[i, 1] = float(self.rng.uniform(self.height * 0.12, self.height * 0.85))
             self.targets[i] = self._pick_target(int(i))
 
         # 2. Vectorized pairwise social repulsion (keeps crowds realistic & creates crush pressure)
@@ -228,13 +241,20 @@ class CrowdSimulator:
         turbulence = 18.0 if not self.params.panic_mode else 46.0
         noise = self.rng.normal(0.0, turbulence, (n, 2)).astype(np.float32)
 
-        # Surge oscillation keeps festival/railway scenes dynamically escalating & recovering
+        # Rotating multi-zone surge wave pulls agents gently toward the active focus zone
+        # (cycles through ALL zones Z1..Z6 so monitoring & alerts never stay locked on Z2 only)
         if self.params.scenario in {"festival_surge", "railway_rush"} and self.params.diversion_pct < 0.25:
-            wave = 0.5 + 0.5 * math.sin(self.time_sec * 0.16 - 0.8)
-            hotspot = np.array([self.width * 0.50, self.height * 0.25], dtype=np.float32)
+            wave = 0.5 + 0.5 * math.sin(self.time_sec * 0.22 - 0.5)
+            zmap = self.venue.zone_map()
+            focus_ids = self._active_focus_zones()
+            fz = zmap.get(focus_ids[0]) or self.venue.zones[0]
+            fx, fy = fz.center_norm()
+            hotspot = np.array([self.width * fx, self.height * fy], dtype=np.float32)
             pull = hotspot - self.positions
             pull_d = np.linalg.norm(pull, axis=1, keepdims=True) + 1e-4
-            pull_force = (pull / pull_d) * (24.0 * wave)
+            # Only attract nearest 60% radius so outer zones remain genuinely active too
+            local_mask = (pull_d < (self.width * 0.48)).astype(np.float32)
+            pull_force = (pull / pull_d) * (18.0 * wave) * local_mask
         else:
             pull_force = 0.0
 

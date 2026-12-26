@@ -270,10 +270,11 @@ with st.sidebar:
     heatmap_alpha = st.slider("Heatmap Opacity", 0.15, 0.75, 0.42, 0.05)
 
     st.markdown("---")
-    st.markdown("**Alert Thresholds**")
-    watch_th = st.slider("Watch", 20, 55, int(DEFAULT_WATCH_THRESHOLD), 2)
-    warn_th = st.slider("Warning", 45, 78, int(DEFAULT_WARNING_THRESHOLD), 2)
-    crit_th = st.slider("Critical", 65, 95, int(DEFAULT_CRITICAL_THRESHOLD), 2)
+    st.markdown("**Alert Thresholds (Synced to All Zones)**")
+    watch_th = st.slider("Watch", 15, 55, int(DEFAULT_WATCH_THRESHOLD), 1)
+    warn_th = st.slider("Warning", 40, 78, int(DEFAULT_WARNING_THRESHOLD), 1)
+    crit_th = st.slider("Critical", 65, 95, int(DEFAULT_CRITICAL_THRESHOLD), 1)
+    st.caption(f"🟢 SAFE <{watch_th} · 🟡 WATCH {watch_th}–{warn_th - 1} · 🟠 WARN {warn_th}–{crit_th - 1} · 🔴 CRIT ≥{crit_th}")
     webhook_url = st.text_input("Optional Alert Webhook URL", value=ALERT_WEBHOOK_URL, placeholder="https://hooks.slack.com/...")
 
     if st.button("Reset Session & Trackers", width="stretch"):
@@ -1663,7 +1664,7 @@ with tab_coord:
     else:
         for zid, grp in shown_coords.groupby("zone_id"):
             z_label = venue.zone_map()[zid].name if zid in venue.zone_map() else zid
-            with st.expander(f"{zid} — {z_label}  ({len(grp)} coordinator device{'s' if len(grp) != 1 else ''})", expanded=(filter_z != "ALL" or zid == "Z2")):
+            with st.expander(f"{zid} — {z_label}  ({len(grp)} coordinator device{'s' if len(grp) != 1 else ''})", expanded=True):
                 for _, dev in grp.iterrows():
                     st_val = dev["status"]
                     st_col = "#10B981" if st_val == "CONNECTED" else ("#F59E0B" if st_val in {"STANDBY", "NOT_CONFIGURED"} else "#EF4444")

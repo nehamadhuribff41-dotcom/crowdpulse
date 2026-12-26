@@ -9,7 +9,13 @@ from typing import Deque, Optional
 import numpy as np
 from sklearn.linear_model import Ridge
 
-from config.settings import RISK_WEIGHTS, get_risk_level
+from config.settings import (
+    DEFAULT_CRITICAL_THRESHOLD,
+    DEFAULT_WARNING_THRESHOLD,
+    DEFAULT_WATCH_THRESHOLD,
+    RISK_WEIGHTS,
+    get_risk_level,
+)
 from core.density import ZoneDensity
 from core.movement import ZoneMovement
 
@@ -68,39 +74,51 @@ class RiskEngine:
         zd: ZoneDensity,
         zm: ZoneMovement,
         timestamp: float,
-        critical_threshold: float = 80.0,
+        critical_threshold: float = DEFAULT_CRITICAL_THRESHOLD,
+        watch_threshold: float = DEFAULT_WATCH_THRESHOLD,
+        warning_threshold: float = DEFAULT_WARNING_THRESHOLD,
     ) -> ZoneRiskReport:
         # Normalized risk factors [0..100]
-        c_density = float(np.clip((zd.density_ppm2 / 4.2) * 100.0, 0.0, 100.0))
-        c_pressure = float(np.clip((zm.crowd_pressure / 4.5) * 100.0, 0.0, 100.0))
+        c_density = float(np.clip((zd.density_ppm2 / 3.6) * 100.0, 0.0, 100.0))
+        c_pressure = float(np.clip((zm.crowd_pressure / 4.2) * 100.0, 0.0, 100.0))
         c_inflow = float(np.clip((max(0.0, zm.net_inflow_rate) / 2.2) * 100.0, 0.0, 100.0))
         c_chaos = float(np.clip(max(zm.direction_entropy, zm.counter_flow_score) * 100.0, 0.0, 100.0))
         c_stag = float(np.clip(zm.stagnation_score * 100.0, 0.0, 100.0))
         c_anom = float(np.clip(zm.anomaly_score * 100.0, 0.0, 100.0))
 
+        # Gate motion/entropy noise in sparse Free-Flow zones (<1.2 p/m²) so a few walkers
+        # never trigger false WATCH/WARNING alarms above denser zones.
+        density_gate = 1.0 if zm.behavior_tag == "PANIC" else float(np.clip(zd.density_ppm2 / 1.2, 0.20, 1.0))
+        c_pressure_eff = c_pressure * density_gate
+        c_chaos_eff = c_chaos * density_gate
+        c_inflow_eff = c_inflow * max(0.35, density_gate)
+        c_anom_eff = c_anom * max(0.30, density_gate)
+
         w = self.weights
         raw_score = (
             w["density"] * c_density
-            + w["pressure"] * c_pressure
-            + w["inflow"] * c_inflow
-            + w["chaos"] * c_chaos
+            + w["pressure"] * c_pressure_eff
+            + w["inflow"] * c_inflow_eff
+            + w["chaos"] * c_chaos_eff
             + w["stagnation"] * c_stag
-            + w["anomaly"] * c_anom
+            + w["anomaly"] * c_anom_eff
         )
 
         # Synergy boost when BOTH high density and danger indicator occur together
-        if zd.density_ppm2 >= 2.8 and (zm.stagnation_score >= 0.5 or zm.counter_flow_score >= 0.5):
+        if zd.density_ppm2 >= 2.4 and (zm.stagnation_score >= 0.45 or zm.counter_flow_score >= 0.45):
             raw_score += 12.0
         if zm.behavior_tag == "PANIC":
             raw_score += 12.0
 
-        # Physical crush-safety floor: static high-density packs (Fruin LOS E/F)
-        # remain hazardous even when velocity variance and inflow drop to zero.
-        if zd.density_ppm2 >= 4.0:
-            crush_floor = 78.0 + min(18.0, (zd.density_ppm2 - 4.0) * 6.0 + zm.stagnation_score * 8.0)
+        # Physical crowd-safety floors aligned with Fruin LOS bands:
+        #   LOS D (1.5–2.0) -> at least WATCH, LOS E (2.0–4.0) -> WARNING, LOS F (>=4.0) -> CRITICAL
+        if zd.density_ppm2 >= 3.8:
+            crush_floor = max(critical_threshold, 82.0 + min(16.0, (zd.density_ppm2 - 3.8) * 6.0 + zm.stagnation_score * 8.0))
             raw_score = max(raw_score, crush_floor)
-        elif zd.density_ppm2 >= 3.0 and zm.stagnation_score >= 0.5:
-            raw_score = max(raw_score, 66.0 + (zd.density_ppm2 - 3.0) * 10.0)
+        elif zd.density_ppm2 >= 2.6:
+            raw_score = max(raw_score, warning_threshold + 6.0 + (zd.density_ppm2 - 2.6) * 10.0)
+        elif zd.density_ppm2 >= 1.5:
+            raw_score = max(raw_score, watch_threshold + 4.0 + (zd.density_ppm2 - 1.5) * 14.0)
 
         # Smooth slightly with recent value to prevent jitter
         hist = self._history.setdefault(zd.zone_id, deque(maxlen=self._history_len))
@@ -145,7 +163,12 @@ class RiskEngine:
             if 1 <= eta <= 900:
                 eta_crit = eta
 
-        level, color = get_risk_level(risk_score)
+        level, color = get_risk_level(
+            risk_score,
+            watch_threshold=watch_threshold,
+            warning_threshold=warning_threshold,
+            critical_threshold=critical_threshold,
+        )
         return ZoneRiskReport(
             zone_id=zd.zone_id,
             zone_name=zd.zone_name,
@@ -207,7 +230,12 @@ class RiskEngine:
         )
 
     @staticmethod
-    def venue_summary(reports: dict[str, ZoneRiskReport]) -> dict:
+    def venue_summary(
+        reports: dict[str, ZoneRiskReport],
+        watch_threshold: float = DEFAULT_WATCH_THRESHOLD,
+        warning_threshold: float = DEFAULT_WARNING_THRESHOLD,
+        critical_threshold: float = DEFAULT_CRITICAL_THRESHOLD,
+    ) -> dict:
         if not reports:
             return {
                 "overall_risk": 0.0,
@@ -227,7 +255,12 @@ class RiskEngine:
         avg_risk = float(np.mean([r.risk_score for r in vals]))
         # Venue risk heavily weights hotspot risk (65% peak + 35% average)
         overall = round(0.65 * peak_zone.risk_score + 0.35 * avg_risk, 1)
-        level, color = get_risk_level(overall)
+        level, color = get_risk_level(
+            overall,
+            watch_threshold=watch_threshold,
+            warning_threshold=warning_threshold,
+            critical_threshold=critical_threshold,
+        )
         etas = [r.eta_critical_sec for r in vals if r.eta_critical_sec is not None]
         return {
             "overall_risk": overall,

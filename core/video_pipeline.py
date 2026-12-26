@@ -152,9 +152,16 @@ class CrowdPulsePipeline:
                 zone_densities[zid],
                 zone_movements[zid],
                 timestamp=elapsed_sec,
+                watch_threshold=self.alerts.watch_threshold,
+                warning_threshold=self.alerts.warning_threshold,
                 critical_threshold=self.alerts.critical_threshold,
             )
-        summary = self.risk.venue_summary(zone_reports)
+        summary = self.risk.venue_summary(
+            zone_reports,
+            watch_threshold=self.alerts.watch_threshold,
+            warning_threshold=self.alerts.warning_threshold,
+            critical_threshold=self.alerts.critical_threshold,
+        )
 
         # 5. Smart crowd management routing & playbook recommendations
         recommendations, rec_by_zone = self.router.generate_recommendations(zone_reports, closed_zones=closed_zones)

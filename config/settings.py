@@ -50,19 +50,19 @@ RISK_BANDS = {
     "CRITICAL": (80.0, 100.0, "#EF4444"),
 }
 
-# Risk scoring weights (sum to 1.0)
+# Risk scoring weights (sum to 1.0) — physical density & pressure dominate so sparse zones stay SAFE
 RISK_WEIGHTS = {
-    "density": 0.34,
-    "pressure": 0.22,
-    "inflow": 0.14,
-    "chaos": 0.12,
-    "stagnation": 0.10,
-    "anomaly": 0.08,
+    "density": 0.45,
+    "pressure": 0.20,
+    "inflow": 0.12,
+    "chaos": 0.09,
+    "stagnation": 0.08,
+    "anomaly": 0.06,
 }
 
-# Alerting thresholds & hysteresis
-DEFAULT_WATCH_THRESHOLD = 40.0
-DEFAULT_WARNING_THRESHOLD = 62.0
+# Alerting thresholds & hysteresis (aligned 1:1 with RISK_BANDS)
+DEFAULT_WATCH_THRESHOLD = 35.0
+DEFAULT_WARNING_THRESHOLD = 60.0
 DEFAULT_CRITICAL_THRESHOLD = 80.0
 ALERT_COOLDOWN_SECONDS = 12.0
 HYSTERESIS_MARGIN = 6.0
@@ -93,10 +93,18 @@ def get_los_info(density_ppm2: float) -> tuple[str, str, str]:
     return "F", "Critical Crush Risk", "#EF4444"
 
 
-def get_risk_level(score: float) -> tuple[str, str]:
+def get_risk_level(
+    score: float,
+    watch_threshold: float = DEFAULT_WATCH_THRESHOLD,
+    warning_threshold: float = DEFAULT_WARNING_THRESHOLD,
+    critical_threshold: float = DEFAULT_CRITICAL_THRESHOLD,
+) -> tuple[str, str]:
     """Return (level_name, hex_color) for a composite risk score (0-100)."""
     s = max(0.0, min(100.0, float(score)))
-    for name, (low, high, color) in RISK_BANDS.items():
-        if low <= s < high or (name == "CRITICAL" and s == 100.0):
-            return name, color
-    return "SAFE", "#10B981"
+    if s >= critical_threshold:
+        return "CRITICAL", RISK_BANDS["CRITICAL"][2]
+    if s >= warning_threshold:
+        return "WARNING", RISK_BANDS["WARNING"][2]
+    if s >= watch_threshold:
+        return "WATCH", RISK_BANDS["WATCH"][2]
+    return "SAFE", RISK_BANDS["SAFE"][2]
