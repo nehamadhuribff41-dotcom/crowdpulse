@@ -381,6 +381,16 @@ class CrowdDatabase:
             ]:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE registered_events ADD COLUMN {col_name} {col_def}")
+            # Safe non-destructive migrations for coordinator email/password login
+            acc_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(coordinator_accounts)").fetchall()
+            }
+            for col_name, col_def in [
+                ("password_hash", "TEXT DEFAULT ''"),
+                ("password_salt", "TEXT DEFAULT ''"),
+            ]:
+                if col_name not in acc_cols:
+                    conn.execute(f"ALTER TABLE coordinator_accounts ADD COLUMN {col_name} {col_def}")
 
     def create_session(
         self,
@@ -1898,14 +1908,16 @@ class CrowdDatabase:
                 """
                 INSERT INTO coordinator_accounts
                 (account_id, identifier, display_name, role, event_id, ntfy_topic,
-                 invite_code_used, active, created_at, last_login_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 invite_code_used, password_hash, password_salt, active, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     role = excluded.role,
                     event_id = excluded.event_id,
                     ntfy_topic = excluded.ntfy_topic,
                     invite_code_used = excluded.invite_code_used,
+                    password_hash = CASE WHEN excluded.password_hash != '' THEN excluded.password_hash ELSE coordinator_accounts.password_hash END,
+                    password_salt = CASE WHEN excluded.password_salt != '' THEN excluded.password_salt ELSE coordinator_accounts.password_salt END,
                     active = excluded.active,
                     last_login_at = excluded.last_login_at
                 """,
@@ -1917,6 +1929,8 @@ class CrowdDatabase:
                     str(rec.get("event_id", "")),
                     str(rec.get("ntfy_topic", "")),
                     str(rec.get("invite_code_used", "")),
+                    str(rec.get("password_hash", "")),
+                    str(rec.get("password_salt", "")),
                     int(rec.get("active", 1)),
                     ts,
                     rec.get("last_login_at") or ts,

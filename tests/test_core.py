@@ -920,6 +920,19 @@ def test_coordinator_otp_invites_and_event_venue_builder(tmp_path: Path) -> None
     # max_uses=1 must now reject second use
     assert not auth.validate_invite_code(inv["invite_code"])["ok"]
 
+    # 4. Email & Password signup, login, wrong password, OTP-to-password upgrade & hash stripping
+    pw_reg = auth.register_with_password("coord@crowd.org", "secret123", display_name="Maya")
+    assert pw_reg["ok"] and "password_hash" not in pw_reg["account"] and "password_salt" not in pw_reg["account"]
+    assert not auth.register_with_password("coord@crowd.org", "otherpass")["ok"]  # duplicate
+    assert not auth.login_with_password("coord@crowd.org", "wrongpw")["ok"]
+    pw_ok = auth.login_with_password("coord@crowd.org", "secret123")
+    assert pw_ok["ok"] and pw_ok["account"]["display_name"] == "Maya"
+    # OTP-created account can add a password via Create Account
+    upg = auth.register_with_password("lead@festival.org", "leadpass99")
+    assert upg["ok"] and auth.login_with_password("lead@festival.org", "leadpass99")["ok"]
+    # Short password rejected
+    assert not auth.register_with_password("short@crowd.org", "123")["ok"]
+
 
 def test_camera_angle_and_perspective_free_space() -> None:
     from core.mobile_field import compute_perspective_free_area, estimate_camera_angle

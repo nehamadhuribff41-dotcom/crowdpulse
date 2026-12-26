@@ -32,6 +32,15 @@ def _hash_otp(otp: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", otp.encode("utf-8"), salt.encode("utf-8"), 60_000).hex()
 
 
+def _hash_password(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+
+
+def _public_account(account: dict[str, Any]) -> dict[str, Any]:
+    """Strip password hashes/salts before storing user dict in Streamlit session state."""
+    return {k: v for k, v in account.items() if k not in {"password_hash", "password_salt"}}
+
+
 def generate_invite_code(prefix: str = "CP") -> str:
     body = "".join(secrets.choice(_INVITE_ALPHABET) for _ in range(6))
     return f"{prefix}-{body}"
@@ -52,7 +61,7 @@ def normalize_ntfy_topic(raw: str) -> str:
 
 
 class CoordinatorAuthManager:
-    """Manages OTP login, salted verification, coordinator accounts, and invite links."""
+    """Manages OTP login, Email & Password login, coordinator accounts, and invite links."""
 
     def __init__(self, db: CrowdDatabase) -> None:
         self.db = db
@@ -81,7 +90,7 @@ class CoordinatorAuthManager:
         cid = f"otp_{uuid.uuid4().hex[:10]}"
 
         channel = "demo"
-        delivery_detail = "Demo OTP generated on-screen (add an ntfy topic for live phone push delivery)."
+        delivery_detail = "SMS/email OTP gateway is not connected — showing Demo OTP on-screen (use Email & Password or enter an ntfy topic for live phone push)."
         if topic:
             status, code, _ms, detail = CoordinatorManager._send_over_channel(
                 channel="ntfy",
@@ -201,7 +210,116 @@ class CoordinatorAuthManager:
         if invite_row:
             self.db.increment_invite_usage(inv_clean)
 
-        return {"ok": True, "account": account, "joined_event_id": str(invite_row["event_id"]) if invite_row else account.get("event_id", "")}
+        return {"ok": True, "account": _public_account(account), "joined_event_id": str(invite_row["event_id"]) if invite_row else account.get("event_id", "")}
+
+    def register_with_password(
+        self,
+        email: str,
+        password: str,
+        display_name: str = "",
+        ntfy_topic: str = "",
+        invite_code: str = "",
+    ) -> dict[str, Any]:
+        """Create a coordinator account (or set password for an existing OTP-only account) with salted PBKDF2 hash."""
+        ident = normalize_identifier(email)
+        if not ident or ("@" not in ident and len(ident) < 6):
+            return {"ok": False, "error": "Enter a valid email address (or phone number)."}
+        if len(password) < 6:
+            return {"ok": False, "error": "Password must be at least 6 characters long."}
+
+        invite_row: Optional[dict[str, Any]] = None
+        inv_clean = invite_code.strip().upper()
+        if inv_clean:
+            inv_chk = self.validate_invite_code(inv_clean)
+            if not inv_chk["ok"]:
+                return {"ok": False, "error": inv_chk["error"]}
+            invite_row = inv_chk["invite"]
+
+        existing = self.db.get_coordinator_account_by_identifier(ident)
+        if existing is not None and str(existing.get("password_hash", "")).strip():
+            return {"ok": False, "error": "An account with this email already has a password. Use **Sign In** instead."}
+
+        salt = secrets.token_hex(16)
+        pw_hash = _hash_password(password, salt)
+        topic = normalize_ntfy_topic(ntfy_topic)
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if existing is None:
+            role = str(invite_row["role"]) if invite_row else "OWNER"
+            event_id = str(invite_row["event_id"]) if invite_row else ""
+            name_use = display_name.strip() or (ident.split("@")[0].title() if "@" in ident else f"Coordinator {ident[-4:]}")
+            account = {
+                "account_id": f"acc_{uuid.uuid4().hex[:8]}",
+                "identifier": ident,
+                "display_name": name_use,
+                "role": role,
+                "event_id": event_id,
+                "ntfy_topic": topic,
+                "invite_code_used": inv_clean,
+                "password_hash": pw_hash,
+                "password_salt": salt,
+                "active": 1,
+                "created_at": now_iso,
+                "last_login_at": now_iso,
+            }
+        else:
+            account = dict(existing)
+            if display_name.strip():
+                account["display_name"] = display_name.strip()
+            if topic:
+                account["ntfy_topic"] = topic
+            if invite_row:
+                account["event_id"] = str(invite_row["event_id"])
+                account["invite_code_used"] = inv_clean
+            account["password_hash"] = pw_hash
+            account["password_salt"] = salt
+            account["last_login_at"] = now_iso
+
+        self.db.upsert_coordinator_account(account)
+        if invite_row:
+            self.db.increment_invite_usage(inv_clean)
+        return {"ok": True, "account": _public_account(account), "joined_event_id": str(invite_row["event_id"]) if invite_row else account.get("event_id", "")}
+
+    def login_with_password(
+        self,
+        email: str,
+        password: str,
+        invite_code: str = "",
+    ) -> dict[str, Any]:
+        """Verify email + salted PBKDF2 password hash and optionally attach an invite code."""
+        ident = normalize_identifier(email)
+        if not ident or not password:
+            return {"ok": False, "error": "Enter both email and password."}
+
+        existing = self.db.get_coordinator_account_by_identifier(ident)
+        if existing is None:
+            return {"ok": False, "error": "No account found for that email. Switch to **Create Account** first."}
+
+        stored_hash = str(existing.get("password_hash", "")).strip()
+        stored_salt = str(existing.get("password_salt", "")).strip()
+        if not stored_hash or not stored_salt:
+            return {"ok": False, "error": "This account was created via OTP and has no password yet. Switch to **Create Account** to set a password, or use **OTP Login**."}
+
+        if not hmac.compare_digest(stored_hash, _hash_password(password, stored_salt)):
+            return {"ok": False, "error": "Incorrect password. Please try again."}
+
+        invite_row: Optional[dict[str, Any]] = None
+        inv_clean = invite_code.strip().upper()
+        if inv_clean:
+            inv_chk = self.validate_invite_code(inv_clean)
+            if not inv_chk["ok"]:
+                return {"ok": False, "error": inv_chk["error"]}
+            invite_row = inv_chk["invite"]
+
+        account = dict(existing)
+        if invite_row:
+            account["event_id"] = str(invite_row["event_id"])
+            account["invite_code_used"] = inv_clean
+        account["last_login_at"] = datetime.now(timezone.utc).isoformat()
+        self.db.upsert_coordinator_account(account)
+        if invite_row:
+            self.db.increment_invite_usage(inv_clean)
+        return {"ok": True, "account": _public_account(account), "joined_event_id": str(invite_row["event_id"]) if invite_row else account.get("event_id", "")}
 
     def create_invite(
         self,
