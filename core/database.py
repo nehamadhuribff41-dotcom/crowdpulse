@@ -1903,6 +1903,7 @@ class CrowdDatabase:
     # ------------------------------------------------------------------
     def upsert_coordinator_account(self, rec: dict[str, Any]) -> None:
         ts = rec.get("created_at") or datetime.now(timezone.utc).isoformat()
+        clean_ident = str(rec["identifier"]).strip().lower()
         with self._connect() as conn:
             conn.execute(
                 """
@@ -1911,6 +1912,7 @@ class CrowdDatabase:
                  invite_code_used, password_hash, password_salt, active, created_at, last_login_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
+                    identifier = excluded.identifier,
                     display_name = excluded.display_name,
                     role = excluded.role,
                     event_id = excluded.event_id,
@@ -1923,8 +1925,8 @@ class CrowdDatabase:
                 """,
                 (
                     str(rec["account_id"]),
-                    str(rec["identifier"]),
-                    str(rec["display_name"]),
+                    clean_ident,
+                    str(rec["display_name"]).strip(),
                     str(rec.get("role", "COORDINATOR")).upper(),
                     str(rec.get("event_id", "")),
                     str(rec.get("ntfy_topic", "")),
@@ -1936,12 +1938,14 @@ class CrowdDatabase:
                     rec.get("last_login_at") or ts,
                 ),
             )
+            conn.commit()
 
     def get_coordinator_account_by_identifier(self, identifier: str) -> Optional[dict[str, Any]]:
+        clean = str(identifier).strip().lower()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM coordinator_accounts WHERE identifier = ? LIMIT 1",
-                (str(identifier),),
+                "SELECT * FROM coordinator_accounts WHERE LOWER(TRIM(identifier)) = ? LIMIT 1",
+                (clean,),
             ).fetchone()
         return dict(row) if row else None
 

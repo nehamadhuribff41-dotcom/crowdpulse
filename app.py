@@ -213,6 +213,7 @@ if _ch2.button("👁️ Citizen's Eye", width="stretch", key="coord_open_citizen
 if _ch3.button("🚪 Logout", width="stretch", key="coord_logout_btn"):
     st.session_state.pop("coord_auth", None)
     st.session_state.pop("auth_pw_mode", None)
+    st.session_state["auth_form_gen"] = int(st.session_state.get("auth_form_gen", 0)) + 1
     st.session_state["show_login"] = False
     st.query_params.clear()
     st.rerun()

@@ -351,31 +351,32 @@ def render_coordinator_login_panel(
 
     # ================= TAB 1: EMAIL & PASSWORD =================
     with tab_pw:
+        _gen = int(st.session_state.get("auth_form_gen", 0))
         pw_mode = st.radio(
             "Account Option",
             ["Sign In", "Create Account"],
             index=0,
             horizontal=True,
             label_visibility="collapsed",
-            key="auth_pw_mode",
+            key=f"auth_pw_mode_{_gen}",
         )
         pc1, pc2 = st.columns([1.2, 1.0])
         with pc1:
             pw_email = st.text_input(
                 "Email Address",
                 placeholder="e.g. coordinator@event.org",
-                key=f"auth_pw_email_{pw_mode}",
+                key=f"auth_pw_email_{pw_mode}_{_gen}",
             )
             if pw_mode == "Create Account":
                 pw_name = st.text_input(
                     "Your Full Name",
                     placeholder="e.g. Neha Sharma",
-                    key="auth_pw_name",
+                    key=f"auth_pw_name_{_gen}",
                 )
                 pw_ntfy = st.text_input(
                     "ntfy Topic (optional, for phone alerts)",
                     placeholder="e.g. crowdpulse-neha",
-                    key="auth_pw_ntfy",
+                    key=f"auth_pw_ntfy_{_gen}",
                 )
             else:
                 pw_name = ""
@@ -385,16 +386,16 @@ def render_coordinator_login_panel(
                 "Password",
                 type="password",
                 placeholder="Minimum 6 characters",
-                key=f"auth_pw_pass_{pw_mode}",
+                key=f"auth_pw_pass_{pw_mode}_{_gen}",
             )
             if pw_mode == "Create Account":
                 pw_confirm = st.text_input(
                     "Confirm Password",
                     type="password",
                     placeholder="Re-enter password",
-                    key="auth_pw_confirm",
+                    key=f"auth_pw_confirm_{_gen}",
                 )
-                if st.button("🚀 Create Account", type="primary", width="stretch", key="auth_pw_signup_btn"):
+                if st.button("🚀 Create Account", type="primary", width="stretch", key=f"auth_pw_signup_btn_{_gen}"):
                     if pw_pass != pw_confirm:
                         st.error("Passwords do not match.")
                     else:
@@ -409,7 +410,7 @@ def render_coordinator_login_panel(
                         else:
                             st.session_state["coord_auth"] = rr["account"]
                             st.session_state["show_login"] = False
-                            st.session_state.pop("auth_pw_mode", None)
+                            st.session_state["auth_form_gen"] = _gen + 1
                             if rr.get("joined_event_id"):
                                 st.session_state["active_event_id"] = rr["joined_event_id"]
                             st.query_params.pop("invite", None)
@@ -418,14 +419,14 @@ def render_coordinator_login_panel(
                             st.rerun()
                             return True
             else:
-                if st.button("🔓 Sign In", type="primary", width="stretch", key="auth_pw_login_btn"):
+                if st.button("🔓 Sign In", type="primary", width="stretch", key=f"auth_pw_login_btn_{_gen}"):
                     lr = auth.login_with_password(email=pw_email, password=pw_pass)
                     if not lr["ok"]:
                         st.error(lr["error"])
                     else:
                         st.session_state["coord_auth"] = lr["account"]
                         st.session_state["show_login"] = False
-                        st.session_state.pop("auth_pw_mode", None)
+                        st.session_state["auth_form_gen"] = _gen + 1
                         if lr.get("joined_event_id"):
                             st.session_state["active_event_id"] = lr["joined_event_id"]
                         st.query_params.pop("invite", None)
@@ -433,7 +434,7 @@ def render_coordinator_login_panel(
                         st.success(f"Welcome back, **{lr['account']['display_name']}**!")
                         st.rerun()
                         return True
-                st.caption("Passwords are securely hashed with salted **PBKDF2-SHA256** (never stored in plaintext).")
+                st.caption("Passwords are securely hashed with salted **PBKDF2-SHA256**. Note: on temporary Cloud Run SQLite storage, accounts reset when the server restarts or redeploys.")
 
     # ================= TAB 2: JOIN WITH INVITE CODE / LINK =================
     with tab_join:

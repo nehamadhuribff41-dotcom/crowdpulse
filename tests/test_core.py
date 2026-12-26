@@ -900,6 +900,9 @@ def test_coordinator_email_password_invites_and_event_venue_builder(tmp_path: Pa
     login_ok = auth.login_with_password("lead@festival.org", "leadpass99")
     assert login_ok["ok"] and login_ok["account"]["display_name"] == "Neha Lead"
     assert "password_hash" not in login_ok["account"]
+    # Case-insensitive & whitespace-trimmed lookup succeeds
+    login_ci = auth.login_with_password("  LEAD@Festival.ORG  ", "leadpass99")
+    assert login_ci["ok"] and login_ci["account"]["account_id"] == ok["account"]["account_id"]
 
     # 3. Create full event with zones, exits, ntfy topic & camera feeds
     zones = generate_default_zones(4, total_area_m2=160.0, num_exits=2)
