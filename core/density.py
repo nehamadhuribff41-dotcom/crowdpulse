@@ -233,22 +233,22 @@ def draw_zone_overlays(
         cv2.rectangle(out, (x1 + 2, y1 + 2), (x2 - 2, y2 - 2), bgr, 2 if lbl in {"SAFE", "WATCH"} else 3)
 
         # Compact HUD pill at top-left of zone
-        badge_w = min(220, (x2 - x1) - 10)
+        badge_w = min(192, (x2 - x1) - 10)
         cv2.rectangle(out, (x1 + 6, y1 + 6), (x1 + 6 + badge_w, y1 + 48), (10, 14, 24), -1)
         cv2.rectangle(out, (x1 + 6, y1 + 6), (x1 + 6 + badge_w, y1 + 48), bgr, 1)
 
-        title = f"{z.zone_id}: {z.name[:16]}"
+        title = f"{z.zone_id}: {z.name[:14]}"
         stats = f"{zone_counts.get(z.zone_id, 0)} pax | {zone_densities.get(z.zone_id, 0.0):.1f}/m2 | R:{risk:.0f}"
-        cv2.putText(out, title, (x1 + 12, y1 + 23), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (235, 242, 250), 1, cv2.LINE_AA)
-        cv2.putText(out, stats, (x1 + 12, y1 + 41), cv2.FONT_HERSHEY_SIMPLEX, 0.40, bgr, 1, cv2.LINE_AA)
+        cv2.putText(out, title, (x1 + 11, y1 + 23), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (235, 242, 250), 1, cv2.LINE_AA)
+        cv2.putText(out, stats, (x1 + 11, y1 + 41), cv2.FONT_HERSHEY_SIMPLEX, 0.38, bgr, 1, cv2.LINE_AA)
 
         # Live risk status pill at top-right of EVERY active zone
-        tag_w = max(56, len(lbl) * 9 + 14)
+        tag_w = max(50, len(lbl) * 8 + 12)
         tx1 = max(x1 + badge_w + 10, x2 - tag_w - 6)
         if tx1 + tag_w <= x2 - 2:
             cv2.rectangle(out, (tx1, y1 + 6), (tx1 + tag_w, y1 + 28), (10, 14, 24), -1)
             cv2.rectangle(out, (tx1, y1 + 6), (tx1 + tag_w, y1 + 28), bgr, 1)
-            cv2.putText(out, lbl, (tx1 + 7, y1 + 21), cv2.FONT_HERSHEY_SIMPLEX, 0.39, bgr, 1, cv2.LINE_AA)
+            cv2.putText(out, lbl, (tx1 + 6, y1 + 21), cv2.FONT_HERSHEY_SIMPLEX, 0.37, bgr, 1, cv2.LINE_AA)
     return out
 
 
