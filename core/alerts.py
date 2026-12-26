@@ -90,16 +90,20 @@ class AlertManager:
             cooldown_elapsed = (elapsed_sec - last_t) >= self.cooldown_sec
 
             if sev in {"WARNING", "CRITICAL"} and (escalated or cooldown_elapsed):
+                crowd_word = (
+                    "very packed" if rep.density_ppm2 >= 3.0
+                    else ("packed" if rep.density_ppm2 >= 2.0 else "getting busy")
+                )
                 eta_note = (
-                    f" Estimated critical crush in ~{rep.eta_critical_sec}s."
+                    f" Could turn critical in ~{rep.eta_critical_sec}s."
                     if (sev == "WARNING" and rep.eta_critical_sec and rep.eta_critical_sec > 0)
                     else ""
                 )
                 msg = (
-                    f"{rep.zone_name} ({zid}) reached {sev}: Risk {rep.risk_score:.0f}/100, "
-                    f"density {rep.density_ppm2:.2f} p/m² (LOS {rep.los_grade}), status {rep.behavior_tag}.{eta_note}"
+                    f"{'URGENT' if sev == 'CRITICAL' else 'WARNING'}: {rep.zone_name} ({zid}) is {crowd_word} "
+                    f"({rep.count} people, risk {rep.risk_score:.0f}/100).{eta_note}"
                 )
-                rec = recommendations_by_zone.get(zid, "Dispatch marshals and divert incoming flow to lower-risk exits.")
+                rec = recommendations_by_zone.get(zid, "Slow entry and guide people toward the safest open exit.")
                 ts_iso = datetime.now(timezone.utc).isoformat()
                 aid = None
                 if self.db is not None:
@@ -168,6 +172,18 @@ class AlertManager:
             pass
 
 
+def _plain_crowd_word(density_ppm2: float) -> str:
+    if density_ppm2 >= 3.5:
+        return "Very Packed"
+    if density_ppm2 >= 2.0:
+        return "Packed"
+    if density_ppm2 >= 1.2:
+        return "Busy"
+    if density_ppm2 >= 0.6:
+        return "Light Crowd"
+    return "Open Space"
+
+
 def build_incident_report_html(
     session_name: str,
     venue_name: str,
@@ -176,34 +192,33 @@ def build_incident_report_html(
     recommendations: list[dict],
     alerts: list[AlertEvent],
 ) -> str:
-    """Generate a self-contained executive HTML incident report for authorities."""
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    """Generate a simple, easy-to-read HTML safety report for coordinators."""
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     zone_rows = "".join(
         f"""
         <tr>
             <td><strong>{r.zone_id}</strong> — {r.zone_name}</td>
-            <td>{r.count}</td>
-            <td>{r.density_ppm2:.2f} p/m² (LOS {r.los_grade})</td>
-            <td>{r.crowd_pressure:.2f}</td>
-            <td>{r.behavior_tag}</td>
-            <td style="color:{r.risk_color};font-weight:700;">{r.risk_score:.1f} ({r.risk_level})</td>
+            <td style="color:{r.risk_color};font-weight:700;">{r.risk_level} ({r.risk_score:.0f}/100)</td>
+            <td>{r.count} people</td>
+            <td>{_plain_crowd_word(r.density_ppm2)} ({r.density_ppm2:.1f}/m²)</td>
+            <td>{r.behavior_tag.title()}</td>
         </tr>"""
         for r in sorted(zone_reports.values(), key=lambda x: -x.risk_score)
     )
     rec_items = "".join(
-        f"<li><strong>[{r['priority']}] {r['title']}:</strong> {r['action']} <em>({r['impact']})</em></li>"
+        f"<li><strong>[{r['priority']}] {r['title']}:</strong> {r['action']}</li>"
         for r in recommendations
     )
     alert_items = "".join(
-        f"<li><strong>[{a.severity}] {a.zone_name}:</strong> {a.message}</li>"
+        f"<li><strong>[{a.severity}] {a.zone_name}:</strong> {a.message} <em>({a.recommendation})</em></li>"
         for a in alerts[:15]
-    ) or "<li>No high-severity alerts recorded in this session window.</li>"
+    ) or "<li>No important warnings recorded in this session.</li>"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>CrowdPulse Incident Report — {session_name}</title>
+<title>CrowdPulse Incident &amp; Safety Report — {session_name}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background:#0b1120; color:#e2e8f0; margin:0; padding:32px; }}
   .card {{ background:#111827; border:1px solid #1e293b; border-radius:12px; padding:22px; margin-bottom:20px; }}
@@ -216,33 +231,33 @@ def build_incident_report_html(
   table {{ width:100%; border-collapse:collapse; font-size:14px; }}
   th, td {{ border-bottom:1px solid #1e293b; padding:10px 8px; text-align:left; }}
   th {{ color:#94a3b8; font-size:12px; text-transform:uppercase; }}
-  ul {{ line-height:1.65; }}
+  ul {{ line-height:1.7; }}
 </style>
 </head>
 <body>
   <div class="card">
-    <h1>CrowdPulse Incident & Safety Assessment</h1>
-    <div style="color:#94a3b8;">Session: {session_name} &bull; Venue: {venue_name} &bull; Generated: {ts}</div>
+    <h1>CrowdPulse Incident &amp; Safety Report</h1>
+    <div style="color:#94a3b8;">Venue: {venue_name} &bull; Session: {session_name} &bull; {ts}</div>
     <div class="kpi-grid">
-      <div class="kpi"><div class="lbl">Overall Risk</div><div class="val" style="color:{summary.get('risk_color', '#10b981')};">{summary.get('overall_risk', 0):.1f} / 100</div></div>
-      <div class="kpi"><div class="lbl">Total Crowd</div><div class="val">{summary.get('total_count', 0)} pax</div></div>
-      <div class="kpi"><div class="lbl">Peak Density</div><div class="val">{summary.get('peak_density', 0):.2f} p/m²</div></div>
-      <div class="kpi"><div class="lbl">Active Anomalies</div><div class="val">{summary.get('active_anomalies', 0)}</div></div>
+      <div class="kpi"><div class="lbl">Overall Status</div><div class="val" style="color:{summary.get('risk_color', '#10b981')};">{summary.get('risk_level', 'SAFE')} ({summary.get('overall_risk', 0):.0f})</div></div>
+      <div class="kpi"><div class="lbl">People Present</div><div class="val">{summary.get('total_count', 0)}</div></div>
+      <div class="kpi"><div class="lbl">Most Crowded</div><div class="val">{_plain_crowd_word(float(summary.get('peak_density', 0)))}</div></div>
+      <div class="kpi"><div class="lbl">Important Alerts</div><div class="val">{len(alerts)}</div></div>
     </div>
   </div>
   <div class="card">
-    <h2>Zone-Wise Risk Breakdown</h2>
+    <h2>What To Do Right Now</h2>
+    <ul>{rec_items}</ul>
+  </div>
+  <div class="card">
+    <h2>Zone-by-Zone Status</h2>
     <table>
-      <thead><tr><th>Zone</th><th>Count</th><th>Density</th><th>Pressure</th><th>Behavior</th><th>Risk Score</th></tr></thead>
+      <thead><tr><th>Zone</th><th>Status</th><th>People</th><th>Crowding</th><th>Movement</th></tr></thead>
       <tbody>{zone_rows}</tbody>
     </table>
   </div>
   <div class="card">
-    <h2>Recommended Crowd Management Actions</h2>
-    <ul>{rec_items}</ul>
-  </div>
-  <div class="card">
-    <h2>Recent Early Warnings</h2>
+    <h2>Important Alerts</h2>
     <ul>{alert_items}</ul>
   </div>
 </body>

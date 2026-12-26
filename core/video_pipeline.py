@@ -171,6 +171,10 @@ class CrowdPulsePipeline:
         }
 
         # 6. Early warning alerts + Smart Emergency Incident Detection + coordinator dispatch
+        exit_briefs_by_zone = {
+            zid: self.router.format_simple_exit_brief(zid, zone_reports, closed_zones=closed_zones)
+            for zid in zone_reports
+        }
         new_alerts = self.alerts.evaluate(session_id, zone_reports, rec_by_zone, elapsed_sec)
         new_incidents = self.emergency_detector.evaluate(
             session_id=session_id,
@@ -189,6 +193,7 @@ class CrowdPulsePipeline:
                 reports=zone_reports,
                 recommendations_by_zone=rec_by_zone,
                 elapsed_sec=elapsed_sec,
+                exit_briefs_by_zone=exit_briefs_by_zone,
             )
 
         # 7. Persist telemetry periodically to SQLite

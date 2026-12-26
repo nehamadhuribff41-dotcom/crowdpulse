@@ -549,6 +549,7 @@ def plot_venue_routing_graph(
     zone_reports: dict[str, ZoneRiskReport],
     highlight_path: list[str] | None = None,
     closed_zones: set[str] | None = None,
+    backup_path: list[str] | None = None,
 ) -> go.Figure:
     closed = closed_zones or set()
     highlight_edges = set()
@@ -556,6 +557,11 @@ def plot_venue_routing_graph(
         for a, b in zip(highlight_path[:-1], highlight_path[1:]):
             highlight_edges.add((a, b))
             highlight_edges.add((b, a))
+    backup_edges = set()
+    if backup_path and len(backup_path) >= 2:
+        for a, b in zip(backup_path[:-1], backup_path[1:]):
+            backup_edges.add((a, b))
+            backup_edges.add((b, a))
 
     fig = go.Figure()
     pos = {}
@@ -563,27 +569,39 @@ def plot_venue_routing_graph(
         cx, cy = z.center_norm()
         pos[z.zone_id] = (cx, 1.0 - cy)
 
+    shown_best_leg = False
+    shown_bkp_leg = False
     for e in venue.corridors:
         x0, y0 = pos[e.source]
         x1, y1 = pos[e.target]
         is_hl = (e.source, e.target) in highlight_edges
+        is_bkp = (e.source, e.target) in backup_edges and not is_hl
         is_closed = (e.source in closed) or (e.target in closed)
+        name = None
+        show_leg = False
         if is_closed:
             col, width, dash = "#475569", 1.5, "dot"
         elif is_hl:
-            col, width, dash = "#00E5FF", 4.5, "solid"
+            col, width, dash = "#00E5FF", 5.0, "solid"
+            if not shown_best_leg:
+                name, show_leg, shown_best_leg = "Best Route (Safer & Shorter)", True, True
+        elif is_bkp:
+            col, width, dash = "#F59E0B", 3.5, "dash"
+            if not shown_bkp_leg:
+                name, show_leg, shown_bkp_leg = "Backup Exit Route", True, True
         elif e.is_emergency:
-            col, width, dash = "#10B981", 2.2, "dash"
+            col, width, dash = "#10B981", 2.0, "dot"
         else:
-            col, width, dash = "rgba(148,163,184,0.45)", 2.0, "solid"
+            col, width, dash = "rgba(148,163,184,0.38)", 1.8, "solid"
         fig.add_trace(
             go.Scatter(
                 x=[x0, x1],
                 y=[y0, y1],
                 mode="lines",
+                name=name or "",
                 line=dict(color=col, width=width, dash=dash),
                 hoverinfo="skip",
-                showlegend=False,
+                showlegend=show_leg,
             )
         )
 
@@ -592,22 +610,23 @@ def plot_venue_routing_graph(
         x, y = pos[z.zone_id]
         rep = zone_reports.get(z.zone_id)
         risk = rep.risk_score if rep else 0.0
+        lvl = "CLOSED" if z.zone_id in closed else (rep.risk_level if rep else "SAFE")
         col = "#475569" if z.zone_id in closed else (rep.risk_color if rep else "#10B981")
         tag = "CLOSED" if z.zone_id in closed else ("EXIT" if z.is_exit else ("ENTRY" if z.is_entry else "ZONE"))
         xs.append(x)
         ys.append(y)
         colors.append(col)
-        texts.append(f"<b>{z.zone_id}</b><br>{risk:.0f}")
-        hovers.append(f"{z.zone_id}: {z.name}<br>Type: {tag}<br>Risk: {risk:.1f}/100<br>Count: {rep.count if rep else 0}")
+        texts.append(f"<b>{z.zone_id}</b><br>{'EXIT' if z.is_exit and z.zone_id not in closed else lvl[:4]}")
+        hovers.append(f"{z.zone_id}: {z.name}<br>Type: {tag}<br>Status: {lvl}<br>Risk: {risk:.0f}/100<br>People: {rep.count if rep else 0}")
 
     fig.add_trace(
         go.Scatter(
             x=xs,
             y=ys,
             mode="markers+text",
-            marker=dict(size=44, color=colors, line=dict(color="#F8FAFC", width=2)),
+            marker=dict(size=46, color=colors, line=dict(color="#F8FAFC", width=2)),
             text=texts,
-            textfont=dict(color="#070B14", size=11),
+            textfont=dict(color="#070B14", size=10),
             hovertext=hovers,
             hoverinfo="text",
             showlegend=False,
@@ -626,9 +645,10 @@ def plot_venue_routing_graph(
             borderpad=2,
         )
 
-    layout = _base_layout(title="Risk-Weighted Safe Evacuation & Diversion Graph", height=340)
+    layout = _base_layout(title="Best & Backup Safe Exit Map", height=355)
     layout["xaxis"] = dict(range=[-0.10, 1.10], visible=False)
-    layout["yaxis"] = dict(range=[-0.10, 1.10], visible=False)
+    layout["yaxis"] = dict(range=[-0.12, 1.12], visible=False)
+    layout["legend"] = dict(orientation="h", yanchor="bottom", y=-0.05, xanchor="center", x=0.5, font=dict(size=11, color="#CBD5E1"))
     fig.update_layout(**layout)
     return fig
 

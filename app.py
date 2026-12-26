@@ -212,6 +212,7 @@ if _ch2.button("👁️ Citizen's Eye", width="stretch", key="coord_open_citizen
     st.rerun()
 if _ch3.button("🚪 Logout", width="stretch", key="coord_logout_btn"):
     st.session_state.pop("coord_auth", None)
+    st.session_state.pop("auth_pw_mode", None)
     st.session_state["show_login"] = False
     st.query_params.clear()
     st.rerun()
@@ -269,25 +270,13 @@ with st.sidebar:
         "OpenCV MOG2 + Centroid": "opencv_mog2",
     }
     default_det_idx = 0 if source_mode == "Live Simulated CCTV" else (1 if source_mode == "Live Camera / RTSP" else 2)
-    det_label = st.selectbox("Detection & Tracking Engine", list(detector_label_map.keys()), index=default_det_idx)
-    detector_mode = detector_label_map[det_label]
     yolo_weights_map = {f"Pretrained COCO ({YOLO_MODEL_NAME})": YOLO_MODEL_NAME}
     if CUSTOM_YOLO_MODEL_PATH.exists():
         yolo_weights_map["Kaggle Crowd/Head (Fine-Tuned)"] = str(CUSTOM_YOLO_MODEL_PATH)
     if SHANGHAITECH_YOLO_MODEL_PATH.exists():
         yolo_weights_map["ShanghaiTech Crowd/Head (Fine-Tuned)"] = str(SHANGHAITECH_YOLO_MODEL_PATH)
-    yolo_weights_label = st.selectbox(
-        "YOLO Model Weights",
-        list(yolo_weights_map.keys()),
-        index=0,
-        disabled=(detector_mode != "yolo_bytetrack"),
-        help="Switch between pretrained COCO full-body person detection and the Kaggle fine-tuned crowd head detector.",
-    )
-    selected_yolo_model = yolo_weights_map[yolo_weights_label]
-    conf_thresh = st.slider("YOLO Confidence Threshold", 0.15, 0.75, 0.30, 0.05)
 
     st.markdown("---")
-    st.markdown("**Feed Parameters**")
     sim_scenario = "festival_surge"
     sim_agents = 140
     sim_panic = False
@@ -306,8 +295,8 @@ with st.sidebar:
                 "normal_flow": "Normal Balanced Flow",
             }[s],
         )
-        sim_agents = st.slider("Live Crowd Size (Agents)", 40, 240, 145, 5)
-        sim_panic = st.checkbox("Trigger Panic / Sprint Mode", value=False)
+        sim_agents = st.slider("Crowd Size", 40, 240, 145, 5)
+        sim_panic = st.checkbox("Simulate Panic / Rush", value=False)
     elif source_mode == "Pre-Recorded Video":
         sample_files = sorted(SAMPLES_DIR.glob("*.mp4"), key=lambda p: (0 if "drive_live" in p.name else 1, p.name))
         uploaded = st.file_uploader("Upload Video (.mp4, .avi, .mov, .mkv)", type=["mp4", "avi", "mov", "mkv"])
@@ -320,7 +309,7 @@ with st.sidebar:
             st.success(f"Loaded upload: {uploaded.name}")
         elif sample_files:
             chosen_sample = st.selectbox(
-                "Or Choose Bundled Sample Video",
+                "Or Choose Sample Video",
                 sample_files,
                 format_func=lambda p: p.stem.replace("_", " ").title(),
             )
@@ -330,31 +319,42 @@ with st.sidebar:
     else:
         rtsp_url = st.text_input("Camera Index or RTSP / HTTP URL", value=DEFAULT_RTSP_URL or "0", help="Enter 0 for webcam or rtsp://user:pass@host/stream")
 
-    st.markdown("---")
-    st.markdown("**Visual Overlays**")
-    oc1, oc2 = st.columns(2)
-    show_heatmap = oc1.checkbox("Heatmap", value=True)
-    show_zones = oc2.checkbox("Zones", value=True)
-    show_boxes = oc1.checkbox("Boxes/IDs", value=True)
-    show_vectors = oc2.checkbox("Vectors", value=True)
-    show_trails = oc1.checkbox("Motion Trails", value=True)
-    show_hotspots = oc2.checkbox("Hotspots", value=True)
-    heatmap_style = st.selectbox(
-        "Heatmap Color Scale",
-        ["safety", "turbo"],
-        format_func=lambda s: "Safety (Green → Yellow → Orange → Red)" if s == "safety" else "Turbo Spectrum",
-    )
-    heatmap_alpha = st.slider("Heatmap Opacity", 0.15, 0.75, 0.42, 0.05)
+    with st.expander("⚙️ Advanced Settings", expanded=False):
+        det_label = st.selectbox("Detection & Tracking Engine", list(detector_label_map.keys()), index=default_det_idx)
+        detector_mode = detector_label_map[det_label]
+        yolo_weights_label = st.selectbox(
+            "YOLO Model Weights",
+            list(yolo_weights_map.keys()),
+            index=0,
+            disabled=(detector_mode != "yolo_bytetrack"),
+            help="Switch between pretrained COCO full-body person detection and the fine-tuned crowd head detector.",
+        )
+        selected_yolo_model = yolo_weights_map[yolo_weights_label]
+        conf_thresh = st.slider("YOLO Confidence Threshold", 0.15, 0.75, 0.30, 0.05)
 
-    st.markdown("---")
-    st.markdown("**Alert Thresholds (Synced to All Zones)**")
-    watch_th = st.slider("Watch", 15, 55, int(DEFAULT_WATCH_THRESHOLD), 1)
-    warn_th = st.slider("Warning", 40, 78, int(DEFAULT_WARNING_THRESHOLD), 1)
-    crit_th = st.slider("Critical", 65, 95, int(DEFAULT_CRITICAL_THRESHOLD), 1)
-    st.caption(f"🟢 SAFE <{watch_th} · 🟡 WATCH {watch_th}–{warn_th - 1} · 🟠 WARN {warn_th}–{crit_th - 1} · 🔴 CRIT ≥{crit_th}")
-    webhook_url = st.text_input("Optional Alert Webhook URL", value=ALERT_WEBHOOK_URL, placeholder="https://hooks.slack.com/...")
+        st.markdown("**Map & Video Overlays**")
+        oc1, oc2 = st.columns(2)
+        show_heatmap = oc1.checkbox("Heatmap", value=True)
+        show_zones = oc2.checkbox("Zones", value=True)
+        show_boxes = oc1.checkbox("Boxes/IDs", value=True)
+        show_vectors = oc2.checkbox("Vectors", value=True)
+        show_trails = oc1.checkbox("Motion Trails", value=True)
+        show_hotspots = oc2.checkbox("Hotspots", value=True)
+        heatmap_style = st.selectbox(
+            "Heatmap Color Scale",
+            ["safety", "turbo"],
+            format_func=lambda s: "Safety (Green → Red)" if s == "safety" else "Turbo Spectrum",
+        )
+        heatmap_alpha = st.slider("Heatmap Opacity", 0.15, 0.75, 0.42, 0.05)
 
-    if st.button("Reset Session & Trackers", width="stretch"):
+        st.markdown("**Alert Limits (Important Alerts Only)**")
+        watch_th = st.slider("Watch", 15, 55, int(DEFAULT_WATCH_THRESHOLD), 1)
+        warn_th = st.slider("Warning (Alert)", 40, 78, int(DEFAULT_WARNING_THRESHOLD), 1)
+        crit_th = st.slider("Critical (Urgent)", 65, 95, int(DEFAULT_CRITICAL_THRESHOLD), 1)
+        st.caption(f"Only alerts at Warning (≥{warn_th}) or Critical (≥{crit_th}) notify coordinators.")
+        webhook_url = st.text_input("Optional Webhook URL", value=ALERT_WEBHOOK_URL, placeholder="https://hooks.slack.com/...")
+
+    if st.button("🔄 Reset Session", width="stretch"):
         st.session_state["session_id"] = f"sess_{uuid.uuid4().hex[:8]}"
         st.session_state["session_started"] = False
         st.session_state["sim_obj"] = None
@@ -509,15 +509,15 @@ render_hero(
 # ---------------------------------------------------------------------------
 tab_live, tab_events, tab_mobile, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
-        "📡 Live Command Center",
-        "🗓️ Events & Access",
+        "📡 Live Overview",
+        "🗓️ Events & Team",
         "👁️ Citizen's Eye",
-        "🤖 AI Assistant & Camera Health",
-        "📈 Predictive Risks & Alerts",
-        "🧭 Smart Routing & Actions",
-        "📱 Zone Coordinators",
-        "🧪 Routing Simulations",
-        "🗂️ Historical Analytics",
+        "🤖 Assistant & Cameras",
+        "📈 Risks & Reports",
+        "🧭 Safe Exit Routes",
+        "📱 Coordinators",
+        "🧪 Simulations",
+        "🗂️ Past Reports",
     ]
 )
 
@@ -908,27 +908,64 @@ with tab_live:
 
         scope_tag = "All Zones & Cameras" if full_venue else f"Filtered: {', '.join(active_zones)} | Cam: {_sel_cam_filter} | {_sel_time_filter}"
         pulse_dot = "🟢 LIVE" if (source_mode == "Live Simulated CCTV" and _auto_live) else "⏸ PAUSED"
-        st.caption(f"{pulse_dot} • **{scope_tag}** • Frame `T+{cur_res.elapsed_sec:.1f}s` • UTC `{datetime.now(timezone.utc).strftime('%H:%M:%S')}`")
+        st.caption(f"{pulse_dot} • **{scope_tag}** • UTC `{datetime.now(timezone.utc).strftime('%H:%M:%S')}`")
 
-        # KPI Grid (2 rows x 4 cards)
+        # Plain-English "What To Do Right Now" Action Banner
+        _live_router = SmartCrowdRouter(venue)
+        _best_exit_info = _live_router.find_safest_exit_route(
+            peak_risk_rep.zone_id, cur_res.zone_reports, closed_zones=st.session_state["closed_zones"]
+        )
+        if peak_risk_rep.risk_score >= 60:
+            _bcol = "#EF4444" if peak_risk_rep.risk_score >= 80 else "#F97316"
+            _blbl = "URGENT ACTION NEEDED" if peak_risk_rep.risk_score >= 80 else "ACTION NEEDED"
+            _verb = "Stop new entries" if peak_risk_rep.risk_score >= 80 else "Slow down entries"
+            _ex_txt = (
+                f"Best Exit: <strong>{_best_exit_info.get('target_exit_name', 'Open Gate')}</strong> "
+                f"({' → '.join(_best_exit_info.get('path', []))}) · {_best_exit_info.get('walk_time_label', '')} walk"
+                if _best_exit_info.get("target_exit")
+                else "Check nearest open exit immediately."
+            )
+            st.markdown(
+                f"<div style='background:{_bcol}18;border:1px solid {_bcol}66;border-left:5px solid {_bcol};"
+                f"border-radius:10px;padding:12px 16px;margin-bottom:10px;'>"
+                f"<div style='font-size:0.72rem;font-weight:800;color:{_bcol};letter-spacing:0.05em;'>⚠️ {_blbl} · {peak_risk_rep.zone_id} {peak_risk_rep.zone_name}</div>"
+                f"<div style='font-size:0.95rem;font-weight:700;color:#F8FAFC;margin-top:2px;'>{_verb} and guide crowd out. {_ex_txt}</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                "<div style='background:#10B98118;border:1px solid #10B98155;border-left:5px solid #10B981;"
+                "border-radius:10px;padding:10px 16px;margin-bottom:10px;'>"
+                "<span style='font-size:0.9rem;font-weight:700;color:#10B981;'>✅ All zones look safe right now</span>"
+                "<span style='font-size:0.86rem;color:#CBD5E1;'> — Crowd is moving smoothly. No urgent action needed.</span>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+        # Clean KPI Grid (plain English labels)
         k1, k2, k3, k4 = st.columns(4)
         k1.markdown(
-            kpi_card("Safety Score (0-100)", f"{scope_safety:.0f}", f"{scope_s_lbl} · Risk {scope_risk:.0f}", scope_s_col),
+            kpi_card("Safety Score", f"{scope_safety:.0f}/100", f"{scope_s_lbl}", scope_s_col),
             unsafe_allow_html=True,
         )
         k2.markdown(
-            kpi_card("Crowd in Scope", f"{scope_count} pax", f"{scope_cap_pct:.0f}% of {scope_cap} cap", "#00E5FF"),
+            kpi_card("People Present", f"{scope_count}", f"{scope_cap_pct:.0f}% full (cap {scope_cap})", "#00E5FF"),
             unsafe_allow_html=True,
         )
         k3.markdown(
-            kpi_card("Gate Entries / Exits", f"{scope_in} / {scope_out}", f"Net flow: {scope_in - scope_out:+d}", "#3B82F6"),
+            kpi_card("Entries / Exits", f"{scope_in} / {scope_out}", f"Inside change: {scope_in - scope_out:+d}", "#3B82F6"),
             unsafe_allow_html=True,
+        )
+        _crowd_word_pk = (
+            "Very Packed" if peak_z_rep.density_ppm2 >= 3.5
+            else ("Packed" if peak_z_rep.density_ppm2 >= 2.0 else ("Busy" if peak_z_rep.density_ppm2 >= 1.2 else "Open Space"))
         )
         k4.markdown(
             kpi_card(
-                "Peak Density",
-                f"{peak_z_rep.density_ppm2:.2f} /m²",
-                f"{peak_z_rep.zone_id} · LOS {peak_z_rep.los_grade}",
+                "Most Crowded",
+                _crowd_word_pk,
+                f"{peak_z_rep.zone_id} · {peak_z_rep.count} people",
                 "#EF4444" if peak_z_rep.density_ppm2 >= 4.0 else ("#F97316" if peak_z_rep.density_ppm2 >= 2.0 else ("#FACC15" if peak_z_rep.density_ppm2 >= 1.0 else "#10B981")),
             ),
             unsafe_allow_html=True,
@@ -937,36 +974,36 @@ with tab_live:
         m1, m2, m3, m4 = st.columns(4)
         m1.markdown(
             kpi_card(
-                "Predicted (+15m)",
-                f"{p15_s.predicted_density_ppm2:.2f} /m²" if p15_s else "-",
-                f"{p15_s.predicted_crowd:.0f} pax · {p15_s.confidence_pct:.0f}% conf." if p15_s else "No forecast",
+                "Next 15 Min",
+                f"{p15_s.predicted_crowd:.0f} people" if p15_s else "-",
+                f"{p15_s.predicted_level} ({p15_s.confidence_pct:.0f}% sure)" if p15_s else "No forecast",
                 p15_s.predicted_color if p15_s else "#94A3B8",
             ),
             unsafe_allow_html=True,
         )
         m2.markdown(
             kpi_card(
-                "Emergency Alerts",
+                "Important Alerts",
                 f"{active_em_n}",
-                f"High-Risk: {', '.join(high_risk_zones) if high_risk_zones else 'None'}",
+                f"Check: {', '.join(high_risk_zones) if high_risk_zones else 'None'}",
                 "#EF4444" if active_em_n > 0 else "#10B981",
             ),
             unsafe_allow_html=True,
         )
         m3.markdown(
             kpi_card(
-                "Peak Risk Zone",
-                f"{peak_risk_rep.zone_id} · {peak_risk_rep.risk_score:.0f}",
-                f"{peak_risk_rep.zone_name[:22]} ({peak_risk_rep.risk_level})",
+                "Zone to Watch",
+                f"{peak_risk_rep.zone_id}",
+                f"{peak_risk_rep.zone_name[:22]} · {peak_risk_rep.risk_level}",
                 peak_risk_rep.risk_color,
             ),
             unsafe_allow_html=True,
         )
         m4.markdown(
             kpi_card(
-                "Cameras / Evac",
-                f"{max(0, cams_ready_s - off_cam_n)}/{max(1, cams_total_s)} UP" if cams_total_s > 0 else "No Cam Linked",
-                f"Evac: {evac_status} · ETA {eta_text}",
+                "Cameras / Exits",
+                f"{max(0, cams_ready_s - off_cam_n)}/{max(1, cams_total_s)} OK" if cams_total_s > 0 else "Live Sim",
+                f"Status: {evac_status}",
                 evac_col if off_cam_n == 0 else "#EF4444",
             ),
             unsafe_allow_html=True,
@@ -983,10 +1020,10 @@ with tab_live:
                     str(filt_locs.iloc[0]["location_id"]) if not filt_locs.empty else f"CAM-{focus_zid}"
                 )
                 feed_bgr = _crop_zone_feed(cur_res.annotated_bgr, venue.zone_map()[focus_zid], cam_lbl, filt_reports[focus_zid])
-                feed_cap = f"{focus_zid} — {venue.zone_map()[focus_zid].name} • Camera: {cam_lbl} • T+{cur_res.elapsed_sec:.1f}s • Risk: {filt_reports[focus_zid].risk_score:.1f}/100 ({filt_reports[focus_zid].risk_level})"
+                feed_cap = f"{focus_zid} — {venue.zone_map()[focus_zid].name} • Status: {filt_reports[focus_zid].risk_level}"
             else:
                 feed_bgr = cur_res.annotated_bgr
-                feed_cap = f"CrowdPulse Tactical Feed • Backend: {cur_res.backend_used} • T+{cur_res.elapsed_sec:.1f}s • Risk: {scope_risk:.1f}/100 ({cur_res.summary['risk_level']})"
+                feed_cap = f"Live Crowd View • Overall Status: {cur_res.summary['risk_level']} ({scope_risk:.0f}/100)"
             st.image(cv2.cvtColor(feed_bgr, cv2.COLOR_BGR2RGB), caption=feed_cap, width="stretch")
 
         with col_heat:
@@ -996,64 +1033,86 @@ with tab_live:
                 key="cc_live_heatmap",
             )
 
-        # Bottom analytics row: Filtered Zone Risk Bars + Live/Historical Trajectory
-        c_bar, c_tl = st.columns([1.0, 1.35])
-        with c_bar:
-            st.plotly_chart(plot_zone_risk_bars(filt_reports), width="stretch", key="cc_live_risk_bars")
-        with c_tl:
-            tl_df, x_col, x_lbl, tl_title = _build_filtered_timeline_df(active_zones, _sel_time_filter, full_venue)
-            st.plotly_chart(
-                plot_live_timeline(
-                    tl_df,
-                    title=tl_title,
-                    x_col=x_col,
-                    x_label=x_lbl,
-                    risk_label="Risk Score" if full_venue else f"{','.join(active_zones)} Risk",
-                    count_label="Total Crowd" if full_venue else f"{','.join(active_zones)} Crowd",
-                ),
-                width="stretch",
-                key="cc_live_timeline",
+        # Simple Live Zone Status Table (plain English, action-first!)
+        st.markdown(f"#### 📊 Live Zone Status ({'All Zones' if full_venue else ', '.join(active_zones)})")
+        simple_rows = []
+        for r in sorted(filt_reports.values(), key=lambda x: -x.risk_score):
+            c_word = (
+                "Very Packed" if r.density_ppm2 >= 3.5
+                else ("Packed" if r.density_ppm2 >= 2.0 else ("Busy" if r.density_ppm2 >= 1.2 else ("Light" if r.density_ppm2 >= 0.6 else "Open")))
             )
-            if _sel_time_filter != "Live Session" and tl_df.empty:
-                st.caption(f"No historical SQLite records found in **{_sel_time_filter}** for this filter yet. Live samples are logging continuously every few seconds.")
-
-        # Live Zone Telemetry Table (filtered to active_zones, stays live automatically)
-        st.markdown(f"#### 📊 Live Zone Telemetry ({'All Zones' if full_venue else ', '.join(active_zones)})")
-        zone_rows = [
-            {
-                "Zone": f"{r.zone_id} — {r.zone_name}",
-                "Count": r.count,
-                "Density (p/m²)": r.density_ppm2,
-                "LOS": f"{r.los_grade} ({r.los_label})",
-                "Avg Speed (m/s)": r.mean_speed_mps,
-                "Pressure": r.crowd_pressure,
-                "Chaos Entropy": r.direction_entropy,
-                "Anomaly Score": r.anomaly_score,
-                "Behavior": r.behavior_tag,
-                "Risk (0-100)": r.risk_score,
-                "Level": r.risk_level,
-                "Trend (/min)": f"{r.trend_per_min:+.1f}",
-            }
-            for r in sorted(filt_reports.values(), key=lambda x: -x.risk_score)
-        ]
-        st.dataframe(pd.DataFrame(zone_rows), width="stretch", hide_index=True)
-
-        # Ranked congestion hotspots filtered to active_zones
-        filt_hotspots = [h for h in (cur_res.hotspots or []) if str(h.get("zone_id", "")) in active_zones]
-        if filt_hotspots:
-            st.markdown("#### 🔥 Active Congestion Hotspots")
-            hs_rows = [
+            rt_inf = _live_router.find_safest_exit_route(r.zone_id, cur_res.zone_reports, closed_zones=st.session_state["closed_zones"])
+            action_str = (
+                f"Guide to {rt_inf['target_exit_name']} ({rt_inf['walk_time_label']})"
+                if r.risk_score >= 60 and rt_inf.get("target_exit")
+                else "Keep monitoring"
+            )
+            trend_word = "Rising" if r.trend_per_min > 3.0 else ("Falling" if r.trend_per_min < -3.0 else "Steady")
+            simple_rows.append(
                 {
-                    "Hotspot": f"HS#{i}",
-                    "Zone": f"{h['zone_id']} — {h['zone_name']}",
-                    "Severity": h["severity"],
-                    "Peak Heat (0–1)": h["peak_heat"],
-                    "Est. People in Zone": h["est_people"],
-                    "Location (norm)": f"({h['x_norm']:.2f}, {h['y_norm']:.2f})",
+                    "Zone": f"{r.zone_id} — {r.zone_name}",
+                    "Status": r.risk_level,
+                    "People": r.count,
+                    "Crowding": c_word,
+                    "Best Action / Exit": action_str,
+                    "Trend": trend_word,
                 }
-                for i, h in enumerate(filt_hotspots, start=1)
+            )
+        st.dataframe(pd.DataFrame(simple_rows), width="stretch", hide_index=True)
+
+        # Full technical charts & telemetry neatly tucked away for specialists
+        with st.expander("🔬 Technical Charts & Detailed Metrics", expanded=False):
+            c_bar, c_tl = st.columns([1.0, 1.35])
+            with c_bar:
+                st.plotly_chart(plot_zone_risk_bars(filt_reports), width="stretch", key="cc_live_risk_bars")
+            with c_tl:
+                tl_df, x_col, x_lbl, tl_title = _build_filtered_timeline_df(active_zones, _sel_time_filter, full_venue)
+                st.plotly_chart(
+                    plot_live_timeline(
+                        tl_df,
+                        title=tl_title,
+                        x_col=x_col,
+                        x_label=x_lbl,
+                        risk_label="Risk Score" if full_venue else f"{','.join(active_zones)} Risk",
+                        count_label="Total Crowd" if full_venue else f"{','.join(active_zones)} Crowd",
+                    ),
+                    width="stretch",
+                    key="cc_live_timeline",
+                )
+            zone_rows = [
+                {
+                    "Zone": f"{r.zone_id} — {r.zone_name}",
+                    "Count": r.count,
+                    "Density (p/m²)": r.density_ppm2,
+                    "LOS": f"{r.los_grade} ({r.los_label})",
+                    "Avg Speed (m/s)": r.mean_speed_mps,
+                    "Pressure": r.crowd_pressure,
+                    "Chaos Entropy": r.direction_entropy,
+                    "Anomaly Score": r.anomaly_score,
+                    "Behavior": r.behavior_tag,
+                    "Risk (0-100)": r.risk_score,
+                    "Level": r.risk_level,
+                    "Trend (/min)": f"{r.trend_per_min:+.1f}",
+                }
+                for r in sorted(filt_reports.values(), key=lambda x: -x.risk_score)
             ]
-            st.dataframe(pd.DataFrame(hs_rows), width="stretch", hide_index=True)
+            st.dataframe(pd.DataFrame(zone_rows), width="stretch", hide_index=True)
+
+            filt_hotspots = [h for h in (cur_res.hotspots or []) if str(h.get("zone_id", "")) in active_zones]
+            if filt_hotspots:
+                st.markdown("**Active Congestion Hotspots**")
+                hs_rows = [
+                    {
+                        "Hotspot": f"HS#{i}",
+                        "Zone": f"{h['zone_id']} — {h['zone_name']}",
+                        "Severity": h["severity"],
+                        "Peak Heat (0–1)": h["peak_heat"],
+                        "Est. People in Zone": h["est_people"],
+                        "Location (norm)": f"({h['x_norm']:.2f}, {h['y_norm']:.2f})",
+                    }
+                    for i, h in enumerate(filt_hotspots, start=1)
+                ]
+                st.dataframe(pd.DataFrame(hs_rows), width="stretch", hide_index=True)
 
     _render_live_command_panel()
 
@@ -1174,35 +1233,33 @@ with tab_pred:
         )
 
     st.markdown("---")
-    st.markdown("### Short-Horizon Zone Forecast (T+30s to T+300s)")
-    zone_ids = sorted(last_res.zone_reports.keys())
-    default_hot = max(last_res.zone_reports.values(), key=lambda r: r.risk_score).zone_id
-    sel_zid = st.selectbox(
-        "Inspect Zone Forecast & Factor Breakdown",
-        zone_ids,
-        index=zone_ids.index(default_hot),
-        format_func=lambda z: f"{z} — {last_res.zone_reports[z].zone_name} (Risk {last_res.zone_reports[z].risk_score:.0f})",
-    )
-    sel_rep = last_res.zone_reports[sel_zid]
+    with st.expander("🔬 Detailed Zone Forecast (Next 30s–300s & Risk Factors)", expanded=False):
+        zone_ids = sorted(last_res.zone_reports.keys())
+        default_hot = max(last_res.zone_reports.values(), key=lambda r: r.risk_score).zone_id
+        sel_zid = st.selectbox(
+            "Select Zone",
+            zone_ids,
+            index=zone_ids.index(default_hot),
+            format_func=lambda z: f"{z} — {last_res.zone_reports[z].zone_name} (Risk {last_res.zone_reports[z].risk_score:.0f})",
+        )
+        sel_rep = last_res.zone_reports[sel_zid]
 
-    fc1, fc2 = st.columns([1.45, 1.0])
-    with fc1:
-        st.plotly_chart(plot_forecast_fan(sel_rep), width="stretch")
-    with fc2:
-        st.plotly_chart(plot_risk_components_radar(sel_rep), width="stretch")
+        fc1, fc2 = st.columns([1.45, 1.0])
+        with fc1:
+            st.plotly_chart(plot_forecast_fan(sel_rep), width="stretch")
+        with fc2:
+            st.plotly_chart(plot_risk_components_radar(sel_rep), width="stretch")
 
-    # Forecast table
-    f_rows = [
-        {
-            "Horizon": f"T+{f.horizon_sec}s",
-            "Predicted Count": f.predicted_count,
-            "Predicted Density (p/m²)": f.predicted_density,
-            "Predicted Risk": f.predicted_risk,
-            "Confidence Band": f"{f.lower_risk:.0f} – {f.upper_risk:.0f}",
-        }
-        for f in sel_rep.forecasts
-    ]
-    st.dataframe(pd.DataFrame(f_rows), width="stretch", hide_index=True)
+        f_rows = [
+            {
+                "Time Ahead": f"+{f.horizon_sec}s",
+                "Expected People": f.predicted_count,
+                "Expected Risk": f.predicted_risk,
+                "Range": f"{f.lower_risk:.0f} – {f.upper_risk:.0f}",
+            }
+            for f in sel_rep.forecasts
+        ]
+        st.dataframe(pd.DataFrame(f_rows), width="stretch", hide_index=True)
 
     st.markdown("---")
     # Smart Emergency Detection & Configurable Thresholds
@@ -1306,45 +1363,45 @@ with tab_pred:
             )
 
     st.markdown("---")
-    st.markdown("### 🤖 ML Crowd Prediction Training & Validation (Scikit-Learn)")
-    st.caption(
-        "Trains **RandomForestRegressor** and **GradientBoostingRegressor** on a strict chronological 75/25 split "
-        "(using real SQLite crossing history when ≥48 hourly buckets exist, otherwise clearly labeled **SIMULATED** seasonal backfill)."
-    )
-    ml_c1, ml_c2 = st.columns([1.2, 2.8])
-    if ml_c1.button("▶ Train & Evaluate ML Models", type="primary", width="stretch", key="ml_train_btn"):
-        with st.spinner("Training RandomForest & GradientBoosting on chronological split..."):
-            ml_res = train_and_evaluate_crowd_models(db=db, max_capacity=max(_total_cap_top, 225), horizon_steps=1)
-            st.session_state["ml_pred_eval"] = ml_res
-            st.toast(f"Best model: {ml_res['best_model']} (MAE {ml_res['best_metrics']['mae']:.2f})")
-    ml_eval = st.session_state.get("ml_pred_eval")
-    if ml_eval:
-        bm = ml_eval["best_metrics"]
-        ml_c2.success(
-            f"Best: **{ml_eval['best_model']}** • Source: `{ml_eval['dataset_source']}` • "
-            f"Test MAE: **{bm['mae']:.2f}** | RMSE: **{bm['rmse']:.2f}** | R²: **{bm['r2']:.3f}** "
-            f"({ml_eval['test_samples']} held-out hours)"
+    with st.expander("🤖 ML Prediction Model Training & Accuracy (Advanced)", expanded=False):
+        st.caption(
+            "Trains **RandomForestRegressor** and **GradientBoostingRegressor** on a chronological 75/25 split "
+            "(uses real SQLite crossing history when ≥48 hourly buckets exist, otherwise labeled **SIMULATED** backfill)."
         )
-        mc1, mc2 = st.columns([1.0, 1.8])
-        with mc1:
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {"Model": mname, **mvals}
-                        for mname, mvals in ml_eval["models"].items()
-                    ]
-                ),
-                width="stretch",
-                hide_index=True,
+        ml_c1, ml_c2 = st.columns([1.2, 2.8])
+        if ml_c1.button("▶ Train & Evaluate ML Models", type="primary", width="stretch", key="ml_train_btn"):
+            with st.spinner("Training RandomForest & GradientBoosting on chronological split..."):
+                ml_res = train_and_evaluate_crowd_models(db=db, max_capacity=max(_total_cap_top, 225), horizon_steps=1)
+                st.session_state["ml_pred_eval"] = ml_res
+                st.toast(f"Best model: {ml_res['best_model']} (MAE {ml_res['best_metrics']['mae']:.2f})")
+        ml_eval = st.session_state.get("ml_pred_eval")
+        if ml_eval:
+            bm = ml_eval["best_metrics"]
+            ml_c2.success(
+                f"Best: **{ml_eval['best_model']}** • Source: `{ml_eval['dataset_source']}` • "
+                f"Test MAE: **{bm['mae']:.2f}** | RMSE: **{bm['rmse']:.2f}** | R²: **{bm['r2']:.3f}** "
+                f"({ml_eval['test_samples']} held-out hours)"
             )
-        with mc2:
-            st.plotly_chart(plot_ml_actual_vs_predicted(ml_eval["validation_curve"], ml_eval["best_model"]), width="stretch")
-    else:
-        ml_runs = db.get_prediction_model_runs(limit=3)
-        if not ml_runs.empty:
-            ml_c2.info(f"Last trained: **{ml_runs.iloc[0]['model_name']}** ({ml_runs.iloc[0]['dataset_source']}) — Test MAE {ml_runs.iloc[0]['mae']:.2f}, R² {ml_runs.iloc[0]['r2']:.3f}")
+            mc1, mc2 = st.columns([1.0, 1.8])
+            with mc1:
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {"Model": mname, **mvals}
+                            for mname, mvals in ml_eval["models"].items()
+                        ]
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
+            with mc2:
+                st.plotly_chart(plot_ml_actual_vs_predicted(ml_eval["validation_curve"], ml_eval["best_model"]), width="stretch")
         else:
-            ml_c2.info("Click **Train & Evaluate ML Models** to run chronological validation and plot Actual vs. Predicted.")
+            ml_runs = db.get_prediction_model_runs(limit=3)
+            if not ml_runs.empty:
+                ml_c2.info(f"Last trained: **{ml_runs.iloc[0]['model_name']}** ({ml_runs.iloc[0]['dataset_source']}) — Test MAE {ml_runs.iloc[0]['mae']:.2f}, R² {ml_runs.iloc[0]['r2']:.3f}")
+            else:
+                ml_c2.info("Click **Train & Evaluate ML Models** to run chronological validation and plot Actual vs. Predicted.")
 
     st.markdown("---")
     ah1, ah2 = st.columns([3.0, 1.2])
@@ -1381,36 +1438,48 @@ with tab_pred:
 
 # =========================== TAB 3: SMART ROUTING & ACTIONS ===========================
 with tab_route:
-    st.subheader("Intelligent Evacuation Assistant & Authority Action Playbook")
+    st.subheader("Safe & Fast Exit Routing")
+    st.caption(
+        "Finds the **best exit routes** combining **safety** (avoiding packed or panicked areas) **and shortest walking time** across all open exits."
+    )
     router = SmartCrowdRouter(venue)
 
     # Live Emergency Exit Status Strip
     exit_statuses = router.get_exit_statuses(last_res.zone_reports, closed_zones=st.session_state["closed_zones"])
     if exit_statuses:
-        st.markdown("**Emergency Exit Status**")
+        st.markdown("**Open Exit Status**")
         ex_cols = st.columns(len(exit_statuses))
         for ec, es in zip(ex_cols, exit_statuses):
             ec.markdown(
                 kpi_card(
                     f"EXIT {es['exit_id']}",
                     es["status"],
-                    f"{es['exit_name']} · {es['density_ppm2']:.2f} /m² ({es['occupancy_pct']:.0f}%)",
+                    f"{es['exit_name']} · {es['crowding_label']} ({es['occupancy_pct']:.0f}%)",
                     es["color"],
                 ),
                 unsafe_allow_html=True,
             )
         st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
 
-    rc1, rc2 = st.columns([1.0, 1.55])
+    rc1, rc2 = st.columns([1.05, 1.5])
     with rc1:
         origin_z = st.selectbox(
-            "Source Zone (Evacuate / Divert From)",
+            "Where are people right now? (Start Zone)",
             [z.zone_id for z in venue.zones],
             index=min(1, len(venue.zones) - 1),
             format_func=lambda z: f"{z} — {venue.zone_map()[z].name}",
         )
+        route_balance_pct = st.slider(
+            "Route Balance: Shorter ↔ Safer",
+            min_value=20,
+            max_value=90,
+            value=62,
+            step=5,
+            help="Higher % prioritizes safer, less-crowded detours. Lower % prefers shorter distance.",
+        )
+        safety_wt = route_balance_pct / 100.0
         closed_selection = st.multiselect(
-            "Simulate Blocked / Closed Zones or Gates",
+            "Mark Any Blocked / Closed Zones or Exits",
             [z.zone_id for z in venue.zones],
             default=[z for z in st.session_state["closed_zones"] if z in venue.zone_map()],
             format_func=lambda z: f"{z} — {venue.zone_map()[z].name}",
@@ -1420,49 +1489,64 @@ with tab_route:
             st.session_state["closed_zones"] = new_closed
             st.rerun()
 
-        route_res = router.find_safest_exit_route(
-            origin_z, last_res.zone_reports, closed_zones=st.session_state["closed_zones"]
-        )
         alt_routes = router.find_alternative_routes(
-            origin_z, last_res.zone_reports, closed_zones=st.session_state["closed_zones"], k=3
+            origin_z,
+            last_res.zone_reports,
+            closed_zones=st.session_state["closed_zones"],
+            k=3,
+            safety_weight=safety_wt,
         )
+        best_path = alt_routes[0]["path"] if alt_routes else [origin_z]
+        backup_path = alt_routes[1]["path"] if len(alt_routes) >= 2 else None
+
         if alt_routes:
-            for ar in alt_routes:
-                is_prim = ar["rank_label"].startswith("PRIMARY")
-                ac = "#00E5FF" if is_prim else "#F59E0B"
+            for idx_r, ar in enumerate(alt_routes):
+                ac = "#00E5FF" if idx_r == 0 else ar.get("badge_color", "#F59E0B")
                 st.markdown(
                     f"""
-                    <div class="cp-panel" style="margin-bottom:8px; border-left:3px solid {ac};">
-                      <div style="font-size:0.70rem;text-transform:uppercase;color:{ac};font-weight:700;">{ar['rank_label']}</div>
+                    <div class="cp-panel" style="margin-bottom:8px; border-left:4px solid {ac};">
+                      <div style="display:flex;justify-content:space-between;align-items:center;">
+                        <span style="font-size:0.70rem;text-transform:uppercase;color:{ac};font-weight:800;">{ar['rank_label']}</span>
+                        <span style="font-size:0.68rem;font-weight:700;color:{ar['badge_color']};">{ar['plain_status']}</span>
+                      </div>
                       <div style="font-size:1.0rem;font-weight:800;color:#F8FAFC;margin-top:3px;">{' → '.join(ar['path'])}</div>
                       <div style="font-size:0.80rem;color:#CBD5E1;margin-top:2px;">{' → '.join(ar['path_names'])}</div>
-                      <div style="font-size:0.75rem;color:#94A3B8;margin-top:5px;">
-                        Exit: <strong>{ar['target_exit_name']}</strong> &bull; {ar['distance_m']}m &bull;
-                        Est. <strong>~{ar['est_evac_sec']}s</strong> &bull; Density {ar['target_density']:.2f}/m² &bull; Cost {ar['cost']}
+                      <div style="font-size:0.78rem;color:#E2E8F0;margin-top:5px;">
+                        Exit: <strong>{ar['target_exit_name']}</strong> &bull;
+                        Walk: <strong>{ar['walk_time_label']}</strong> ({ar['distance_m']:.0f}m) &bull;
+                        Safety: <strong style="color:{ar['badge_color']};">{ar['safety_score']:.0f}%</strong>
                       </div>
+                      <div style="font-size:0.74rem;color:#94A3B8;margin-top:3px;">{ar['why_chosen']}</div>
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
         else:
-            st.error("No reachable open exit from this zone. Unblock at least one emergency exit above.")
+            st.error("No open exit can be reached from this zone. Reopen at least one exit above.")
 
     with rc2:
         st.plotly_chart(
             plot_venue_routing_graph(
                 venue,
                 last_res.zone_reports,
-                highlight_path=route_res["path"],
+                highlight_path=best_path,
                 closed_zones=st.session_state["closed_zones"],
+                backup_path=backup_path,
             ),
             width="stretch",
         )
 
-    st.markdown("### Zone-Wise Evacuation Plan")
-    evac_plan = router.zone_evacuation_plan(last_res.zone_reports, closed_zones=st.session_state["closed_zones"])
-    st.dataframe(pd.DataFrame(evac_plan), width="stretch", hide_index=True)
+    st.markdown("### All Zones — Quick Exit Plan")
+    evac_plan = router.zone_evacuation_plan(
+        last_res.zone_reports,
+        closed_zones=st.session_state["closed_zones"],
+        safety_weight=safety_wt,
+    )
+    evac_cols = ["Zone", "Status", "People", "Crowding", "Best Exit", "Best Path", "Walk Time", "Route Safety", "Backup Exit", "Backup Path"]
+    evac_df = pd.DataFrame(evac_plan)
+    st.dataframe(evac_df[[c for c in evac_cols if c in evac_df.columns]], width="stretch", hide_index=True)
 
-    st.markdown("### Prioritized Tactical Recommendations")
+    st.markdown("### What Coordinators Should Do Now")
     recs, _ = router.generate_recommendations(last_res.zone_reports, closed_zones=st.session_state["closed_zones"])
     for rec in recs:
         col = rec["color"]
@@ -1474,10 +1558,10 @@ with tab_route:
                   <span class="cp-badge" style="background:{col}22;color:{col};border:1px solid {col}66;">{rec['priority']}</span>
                   &nbsp;<strong>{rec['title']}</strong>
                 </div>
-                <span style="font-size:0.76rem;color:#00E5FF;font-family:'JetBrains Mono',monospace;">Route: {rec['route']}</span>
+                <span style="font-size:0.76rem;color:#00E5FF;font-family:'JetBrains Mono',monospace;">Path: {rec['route']}</span>
               </div>
               <div style="font-size:0.88rem;color:#E2E8F0;">{rec['action']}</div>
-              <div style="font-size:0.78rem;color:#10B981;margin-top:5px;">Projected Impact: {rec['impact']}</div>
+              <div style="font-size:0.78rem;color:#10B981;margin-top:4px;">{rec['impact']}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1674,24 +1758,39 @@ with tab_sim:
 
 # =========================== TAB 5: HISTORICAL ANALYTICS ===========================
 with tab_hist:
-    st.subheader("SQLite Session Archive & Historical Crowd Analytics")
+    st.subheader("Past Event Reports & Crowd History")
+    st.caption("Review previous sessions, peak crowds, and important alerts — download CSV reports anytime.")
     sessions_df = db.list_sessions(limit=30)
     if sessions_df.empty:
         st.info("No recorded sessions yet.")
     else:
-        st.dataframe(
-            sessions_df[["session_id", "name", "source_type", "venue_id", "detector_backend", "snapshots", "peak_risk", "peak_count", "alert_count", "started_at"]],
-            width="stretch",
-            hide_index=True,
+        _hk1, _hk2, _hk3, _hk4 = st.columns(4)
+        _hk1.markdown(kpi_card("Saved Sessions", f"{len(sessions_df)}", "Recorded logs", "#00E5FF"), unsafe_allow_html=True)
+        _hk2.markdown(kpi_card("Highest Crowd", f"{int(sessions_df['peak_count'].max())}", "Peak people seen", "#3B82F6"), unsafe_allow_html=True)
+        _hk3.markdown(kpi_card("Highest Risk", f"{float(sessions_df['peak_risk'].max()):.0f}/100", "Worst moment", "#F97316"), unsafe_allow_html=True)
+        _hk4.markdown(kpi_card("Alerts Logged", f"{int(sessions_df['alert_count'].sum())}", "Across sessions", "#EF4444"), unsafe_allow_html=True)
+        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+
+        _sess_show = sessions_df[["name", "source_type", "peak_count", "peak_risk", "alert_count", "started_at"]].rename(
+            columns={
+                "name": "Session / Event",
+                "source_type": "Source",
+                "peak_count": "Peak People",
+                "peak_risk": "Peak Risk (0-100)",
+                "alert_count": "Alerts",
+                "started_at": "Started (UTC)",
+            }
         )
+        st.dataframe(_sess_show, width="stretch", hide_index=True)
+
         _s_ids = sessions_df["session_id"].tolist()
         _rich = sessions_df.index[sessions_df["snapshots"] >= 5].tolist()
         _default_sidx = int(_rich[0]) if _rich else 0
         chosen_sid = st.selectbox(
-            "Inspect Session Telemetry",
+            "Choose a Session to View Details",
             _s_ids,
             index=_default_sidx,
-            format_func=lambda s: f"{s} — {sessions_df.loc[sessions_df['session_id'] == s, 'name'].iloc[0]}",
+            format_func=lambda s: f"{sessions_df.loc[sessions_df['session_id'] == s, 'name'].iloc[0]} ({s})",
         )
         t_df = db.get_session_telemetry(chosen_sid)
         z_df = db.get_session_zone_metrics(chosen_sid)
@@ -1705,150 +1804,97 @@ with tab_hist:
 
         if not t_df.empty:
             st.download_button(
-                "⬇️ Export Session Telemetry (CSV)",
+                "⬇️ Download Session Report (CSV)",
                 data=z_df.to_csv(index=False).encode("utf-8"),
                 file_name=f"crowdpulse_{chosen_sid}_zones.csv",
                 mime="text/csv",
             )
         if not a_df.empty:
-            st.markdown("#### Alerts Recorded in Session")
-            st.dataframe(a_df[["ts_iso", "zone_id", "severity", "risk_score", "density_ppm2", "behavior_tag", "message"]], width="stretch", hide_index=True)
+            st.markdown("#### Important Alerts in This Session")
+            _a_show = a_df[["ts_iso", "zone_id", "severity", "message", "recommendation"]].rename(
+                columns={"ts_iso": "Time", "zone_id": "Zone", "severity": "Level", "message": "What Happened", "recommendation": "Action"}
+            )
+            st.dataframe(_a_show, width="stretch", hide_index=True)
 
     sims_df = db.get_simulation_runs(limit=15)
     if not sims_df.empty:
-        st.markdown("#### Saved Routing Simulation Runs")
-        st.dataframe(sims_df[["run_id", "ts_iso", "name", "venue_id", "peak_risk", "peak_density", "time_to_critical_sec", "avg_evac_sec"]], width="stretch", hide_index=True)
+        with st.expander("🧪 Saved Routing Simulation Runs", expanded=False):
+            st.dataframe(sims_df[["run_id", "ts_iso", "name", "venue_id", "peak_risk", "peak_density", "time_to_critical_sec", "avg_evac_sec"]], width="stretch", hide_index=True)
 
     st.markdown("---")
-    st.markdown("### 🧠 Kaggle Trained Models & Benchmark Report")
-    if TRAINING_REPORT_PATH.exists():
-        krep = json.loads(TRAINING_REPORT_PATH.read_text())
-        yrep = krep.get("yolo_crowd_detector", {})
-        mrep = krep.get("mall_count_calibrator", {})
-        y_base = yrep.get("baseline_coco", {})
-        y_ft = yrep.get("finetuned_kaggle", {})
-        best_m_name = mrep.get("best_model", "")
-        best_m_label = best_m_name.replace("_", " ").title()
-        m_raw_t = mrep.get("models", {}).get("raw_yolov8n", {}).get("test", {})
-        m_best_t = mrep.get("models", {}).get(best_m_name, {}).get("test", {})
+    with st.expander("🧠 AI Model Benchmarks & Dataset Training Reports (Technical)", expanded=False):
+        if TRAINING_REPORT_PATH.exists():
+            krep = json.loads(TRAINING_REPORT_PATH.read_text())
+            yrep = krep.get("yolo_crowd_detector", {})
+            mrep = krep.get("mall_count_calibrator", {})
+            y_base = yrep.get("baseline_coco", {})
+            y_ft = yrep.get("finetuned_kaggle", {})
+            best_m_name = mrep.get("best_model", "")
+            best_m_label = best_m_name.replace("_", " ").title()
+            m_raw_t = mrep.get("models", {}).get("raw_yolov8n", {}).get("test", {})
+            m_best_t = mrep.get("models", {}).get(best_m_name, {}).get("test", {})
 
-        st.caption(
-            f"Trained on real public Kaggle datasets: **`{yrep.get('dataset_slug', '')}`** (YOLOv8n crowd/head detector) "
-            f"and **`{mrep.get('dataset_slug', '')}`** (CCTV crowd-count calibrator, chronological split)."
-        )
-        kc1, kc2, kc3, kc4 = st.columns(4)
-        with kc1:
-            st.markdown(
-                kpi_card(
-                    "YOLOv8n Crowd mAP@50",
-                    f"{y_ft.get('map50', 0):.3f}",
-                    f"vs {y_base.get('map50', 0):.3f} COCO baseline",
-                    "#00E5FF",
-                ),
-                unsafe_allow_html=True,
+            st.caption(
+                f"Trained on public Kaggle datasets: **`{yrep.get('dataset_slug', '')}`** (YOLOv8n crowd/head detector) "
+                f"and **`{mrep.get('dataset_slug', '')}`** (CCTV crowd-count calibrator)."
             )
-        with kc2:
-            st.markdown(
-                kpi_card(
-                    "YOLO Val Count MAE",
-                    f"{y_ft.get('count_mae', 0):.2f}",
-                    f"vs {y_base.get('count_mae', 0):.2f} baseline ({yrep.get('split', {}).get('val_images', 0)} imgs)",
-                    "#10B981",
-                ),
-                unsafe_allow_html=True,
-            )
-        with kc3:
-            st.markdown(
-                kpi_card(
-                    f"Mall Test MAE ({best_m_label})",
-                    f"{m_best_t.get('mae', 0):.2f}",
-                    f"vs {m_raw_t.get('mae', 0):.2f} raw YOLOv8n",
-                    "#3B82F6",
-                ),
-                unsafe_allow_html=True,
-            )
-        with kc4:
-            st.markdown(
-                kpi_card(
-                    "Mall Test R² Score",
-                    f"{m_best_t.get('r2', 0):.3f}",
-                    f"MAPE: {m_best_t.get('mape_pct', 0):.1f}% on held-out frames",
-                    "#8B5CF6",
-                ),
-                unsafe_allow_html=True,
-            )
+            kc1, kc2, kc3, kc4 = st.columns(4)
+            kc1.markdown(kpi_card("YOLOv8n Crowd mAP@50", f"{y_ft.get('map50', 0):.3f}", f"vs {y_base.get('map50', 0):.3f} COCO baseline", "#00E5FF"), unsafe_allow_html=True)
+            kc2.markdown(kpi_card("YOLO Val Count MAE", f"{y_ft.get('count_mae', 0):.2f}", f"vs {y_base.get('count_mae', 0):.2f} baseline ({yrep.get('split', {}).get('val_images', 0)} imgs)", "#10B981"), unsafe_allow_html=True)
+            kc3.markdown(kpi_card(f"Mall Test MAE ({best_m_label})", f"{m_best_t.get('mae', 0):.2f}", f"vs {m_raw_t.get('mae', 0):.2f} raw YOLOv8n", "#3B82F6"), unsafe_allow_html=True)
+            kc4.markdown(kpi_card("Mall Test R² Score", f"{m_best_t.get('r2', 0):.3f}", f"MAPE: {m_best_t.get('mape_pct', 0):.1f}% held-out", "#8B5CF6"), unsafe_allow_html=True)
 
-        kp1, kp2 = st.columns(2)
-        with kp1:
-            st.plotly_chart(plot_kaggle_model_comparison(mrep), width="stretch")
-        with kp2:
-            st.plotly_chart(plot_kaggle_calibration_curve(mrep.get("test_curve", []), best_label=best_m_label), width="stretch")
+            kp1, kp2 = st.columns(2)
+            with kp1:
+                st.plotly_chart(plot_kaggle_model_comparison(mrep), width="stretch")
+            with kp2:
+                st.plotly_chart(plot_kaggle_calibration_curve(mrep.get("test_curve", []), best_label=best_m_label), width="stretch")
 
-        y_raw_p = Path(yrep.get("comparison_image", ""))
-        m_raw_p = Path(mrep.get("sample_image", ""))
-        y_img = y_raw_p if y_raw_p.exists() else (OUTPUTS_DIR / y_raw_p.name if y_raw_p.name else Path(""))
-        m_img = m_raw_p if m_raw_p.exists() else (OUTPUTS_DIR / m_raw_p.name if m_raw_p.name else Path(""))
-        if (y_img.is_file()) or (m_img.is_file()):
-            ic1, ic2 = st.columns(2)
-            if y_img.is_file():
-                ic1.image(str(y_img), caption="Kaggle Public Transport Crowd Dataset: Pretrained COCO vs Fine-Tuned YOLOv8n", width="stretch")
-            if m_img.is_file():
-                ic2.image(str(m_img), caption="Kaggle Mall Dataset: Held-Out Test Frame Calibration Result", width="stretch")
-    else:
-        st.info("No Kaggle training report found yet. Run `python scripts/train_kaggle_models.py` to download the Kaggle datasets and train both models.")
+            y_raw_p = Path(yrep.get("comparison_image", ""))
+            m_raw_p = Path(mrep.get("sample_image", ""))
+            y_img = y_raw_p if y_raw_p.exists() else (OUTPUTS_DIR / y_raw_p.name if y_raw_p.name else Path(""))
+            m_img = m_raw_p if m_raw_p.exists() else (OUTPUTS_DIR / m_raw_p.name if m_raw_p.name else Path(""))
+            if y_img.is_file() or m_img.is_file():
+                ic1, ic2 = st.columns(2)
+                if y_img.is_file():
+                    ic1.image(str(y_img), caption="Kaggle Transport Dataset: COCO vs Fine-Tuned YOLOv8n", width="stretch")
+                if m_img.is_file():
+                    ic2.image(str(m_img), caption="Kaggle Mall Dataset: Calibration Result", width="stretch")
+        else:
+            st.info("No Kaggle training report found yet.")
 
-    if EXTERNAL_REPORT_PATH.exists():
-        st.markdown("---")
-        st.markdown("### 🌐 External Dataset Benchmarks (ShanghaiTech, PNNL ParkingLOT & PETS2009)")
-        erep = json.loads(EXTERNAL_REPORT_PATH.read_text(encoding="utf-8"))
-        st_b = erep["shanghaitech_yolo_part_b"]
-        st_cal = erep["shanghaitech_count_calibrator"]
-        ek1, ek2, ek3, ek4 = st.columns(4)
-        ek1.markdown(kpi_card("COCO Baseline MAE", f"{st_b['baseline_coco']['mae']:.1f}", f"R² {st_b['baseline_coco']['r2']:.2f} (Part B)", "#EF4444"), unsafe_allow_html=True)
-        ek2.markdown(kpi_card("Kaggle Head MAE", f"{st_b['kaggle_head_yolov8n']['mae']:.1f}", f"R² {st_b['kaggle_head_yolov8n']['r2']:.2f} (Part B)", "#F59E0B"), unsafe_allow_html=True)
-        ek3.markdown(kpi_card("ShanghaiTech FT MAE", f"{st_b['shanghaitech_finetuned_yolov8n']['mae']:.1f}", f"R² {st_b['shanghaitech_finetuned_yolov8n']['r2']:.2f} (3.7× better)", "#10B981"), unsafe_allow_html=True)
-        ek4.markdown(kpi_card("RF Calibrator MAE", f"{st_cal['models']['random_forest']['part_b_cctv']['mae']:.1f}", f"R² {st_cal['models']['random_forest']['part_b_cctv']['r2']:.2f} (Part B)", "#00E5FF"), unsafe_allow_html=True)
+        if EXTERNAL_REPORT_PATH.exists():
+            st.markdown("---")
+            st.markdown("**External Dataset Benchmarks (ShanghaiTech, PNNL ParkingLOT & PETS2009)**")
+            erep = json.loads(EXTERNAL_REPORT_PATH.read_text(encoding="utf-8"))
+            st_b = erep["shanghaitech_yolo_part_b"]
+            st_cal = erep["shanghaitech_count_calibrator"]
+            ek1, ek2, ek3, ek4 = st.columns(4)
+            ek1.markdown(kpi_card("COCO Baseline MAE", f"{st_b['baseline_coco']['mae']:.1f}", f"R² {st_b['baseline_coco']['r2']:.2f} (Part B)", "#EF4444"), unsafe_allow_html=True)
+            ek2.markdown(kpi_card("Kaggle Head MAE", f"{st_b['kaggle_head_yolov8n']['mae']:.1f}", f"R² {st_b['kaggle_head_yolov8n']['r2']:.2f} (Part B)", "#F59E0B"), unsafe_allow_html=True)
+            ek3.markdown(kpi_card("ShanghaiTech FT MAE", f"{st_b['shanghaitech_finetuned_yolov8n']['mae']:.1f}", f"R² {st_b['shanghaitech_finetuned_yolov8n']['r2']:.2f} (3.7× better)", "#10B981"), unsafe_allow_html=True)
+            ek4.markdown(kpi_card("RF Calibrator MAE", f"{st_cal['models']['random_forest']['part_b_cctv']['mae']:.1f}", f"R² {st_cal['models']['random_forest']['part_b_cctv']['r2']:.2f} (Part B)", "#00E5FF"), unsafe_allow_html=True)
+            ec1, ec2 = st.columns(2)
+            st_img = OUTPUTS_DIR / "shanghaitech_eval_predictions.jpg"
+            pl_img = OUTPUTS_DIR / "parkinglot_bytetrack_demo.jpg"
+            if st_img.is_file():
+                ec1.image(str(st_img), caption="ShanghaiTech Part B: GT vs COCO vs Fine-Tuned YOLOv8n", width="stretch")
+            if pl_img.is_file():
+                ec2.image(str(pl_img), caption="PNNL ParkingLOT 1: YOLOv8n + ByteTrack", width="stretch")
 
-        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-        ec1, ec2 = st.columns(2)
-        st_img = OUTPUTS_DIR / "shanghaitech_eval_predictions.jpg"
-        pl_img = OUTPUTS_DIR / "parkinglot_bytetrack_demo.jpg"
-        if st_img.is_file():
-            ec1.image(str(st_img), caption="ShanghaiTech Part B Test Set: GT vs COCO vs Fine-Tuned YOLOv8n", width="stretch")
-        if pl_img.is_file():
-            ec2.image(str(pl_img), caption="PNNL ParkingLOT 1 (1080p): Real YOLOv8n + ByteTrack Tracking", width="stretch")
-
-        with st.expander("📋 Dataset Source Status & Video Benchmark Metrics", expanded=False):
-            st.dataframe(
-                pd.DataFrame([{"Source": k, "Status": v} for k, v in erep.get("sources_status", {}).items()]),
-                width="stretch",
-                hide_index=True,
-            )
-            pl_rows = [
-                {"Video": k, **v}
-                for k, v in erep.get("video_benchmarks", {}).get("parkinglot_bytetrack", {}).items()
-            ]
-            if pl_rows:
-                st.dataframe(pd.DataFrame(pl_rows), width="stretch", hide_index=True)
-
-    _drive_rep_p = OUTPUTS_DIR / "drive_training_report.json"
-    if _drive_rep_p.exists():
-        st.markdown("---")
-        st.markdown("### ☁️ Google Drive Crowd Dataset Training Report (7 Real Videos)")
-        _drep = json.loads(_drive_rep_p.read_text(encoding="utf-8"))
-        _dk1, _dk2, _dk3, _dk4 = st.columns(4)
-        _dk1.markdown(kpi_card("Videos Used", "7 MP4s", f"{_drep['split']['train_frames']} train / {_drep['split']['val_frames']} val", "#00E5FF"), unsafe_allow_html=True)
-        _dk2.markdown(kpi_card("Base FT Val MAE", f"{_drep.get('uncapped_eval', {}).get('base_mae', 317.4):.1f}", "ShanghaiTech FT (selected)", "#10B981"), unsafe_allow_html=True)
-        _dk3.markdown(kpi_card("Drive FT Val MAE", f"{_drep.get('uncapped_eval', {}).get('drive_ft_mae', 365.2):.1f}", "10-epoch transfer run", "#F59E0B"), unsafe_allow_html=True)
-        _dk4.markdown(kpi_card("Live Feed Clip", "16.0s H.264", "3.7 MB looping CCTV", "#3B82F6"), unsafe_allow_html=True)
-        st.caption(
-            "Honest evaluation note: we fine-tuned `crowdpulse_drive_yolov8n.onnx` on 63 chronological train frames across all 7 Drive videos "
-            "(21,579 pseudo-labeled head instances in the 35 held-out val frames). Because **ShanghaiTech FT + 2×2 tiled head rescue** scored lower uncapped MAE "
-            "(317.4 vs 365.2), it remains active in production while **giant border wall FP filtering** and **overhead shoulder-footprint free space** boosted real-scene counts 8×–19×."
-        )
-        _dcomp = OUTPUTS_DIR / "drive_training_comparison.jpg"
-        if _dcomp.exists():
-            st.image(str(_dcomp), caption="Held-Out Google Drive Validation Frames: Baseline vs Drive Fine-Tuned YOLOv8n", width="stretch")
+        _drive_rep_p = OUTPUTS_DIR / "drive_training_report.json"
+        if _drive_rep_p.exists():
+            st.markdown("---")
+            st.markdown("**Google Drive Crowd Dataset Training (7 Real Videos)**")
+            _drep = json.loads(_drive_rep_p.read_text(encoding="utf-8"))
+            _dk1, _dk2, _dk3, _dk4 = st.columns(4)
+            _dk1.markdown(kpi_card("Videos Used", "7 MP4s", f"{_drep['split']['train_frames']} train / {_drep['split']['val_frames']} val", "#00E5FF"), unsafe_allow_html=True)
+            _dk2.markdown(kpi_card("Base FT Val MAE", f"{_drep.get('uncapped_eval', {}).get('base_mae', 317.4):.1f}", "ShanghaiTech FT (active)", "#10B981"), unsafe_allow_html=True)
+            _dk3.markdown(kpi_card("Drive FT Val MAE", f"{_drep.get('uncapped_eval', {}).get('drive_ft_mae', 365.2):.1f}", "10-epoch transfer run", "#F59E0B"), unsafe_allow_html=True)
+            _dk4.markdown(kpi_card("Live Feed Clip", "16.0s H.264", "3.7 MB looping CCTV", "#3B82F6"), unsafe_allow_html=True)
+            _dcomp = OUTPUTS_DIR / "drive_training_comparison.jpg"
+            if _dcomp.exists():
+                st.image(str(_dcomp), caption="Held-Out Google Drive Validation Frames: Baseline vs Fine-Tuned", width="stretch")
 
 
 # =========================== TAB 6: ZONE COORDINATORS & DEVICES ===========================
@@ -1918,7 +1964,17 @@ with tab_coord:
             c_device = fc4.text_input("Device Label / ID", placeholder="e.g. Pixel 8 · Gate North")
             fc5, fc6 = st.columns(2)
             c_channel = fc5.selectbox("Connection Channel", list(CHANNELS.keys()), format_func=lambda k: CHANNELS[k])
-            c_min_sev = fc6.selectbox("Alert Sensitivity (Min Severity)", ["WATCH", "WARNING", "CRITICAL", "ALL"])
+            c_min_sev = fc6.selectbox(
+                "Which Alerts to Send",
+                ["WARNING", "CRITICAL", "WATCH", "ALL"],
+                index=0,
+                format_func=lambda s: {
+                    "WARNING": "Important Only (Warning & Urgent)",
+                    "CRITICAL": "Urgent Emergencies Only",
+                    "WATCH": "Medium & Above (incl. Watch)",
+                    "ALL": "All Updates",
+                }[s],
+            )
             c_endpoint = st.text_input(
                 "Device Endpoint / Topic / Phone / Chat ID",
                 placeholder="Blank for In-App Pager • https://ntfy.sh/crowdpulse-z2 • https://webhook.url • +91XXXXXXXXXX",
@@ -1956,25 +2012,39 @@ with tab_coord:
                         st.rerun()
 
     with sim_col:
-        st.markdown("#### ⚡ Trigger Zone Condition-Change Test")
-        st.caption("Simulate a condition shift in a specific zone to verify only its assigned coordinators receive the alert signal.")
+        st.markdown("#### ⚡ Send Simple Test Alert")
+        st.caption("Preview & send a short alert (with Best Exit & Backup Exit) to only the selected zone's coordinators.")
         t_zone = st.selectbox("Target Zone", zone_ids_all, format_func=lambda zid: f"{zid} — {venue.zone_map()[zid].name}", key="coord_test_zone")
         t_trans = st.selectbox(
-            "Condition Transition",
+            "Situation",
             [
                 ("SAFE", "WARNING", "SURGE", 68.0, 2.75),
                 ("WARNING", "CRITICAL", "BOTTLENECK", 89.0, 4.35),
-                ("WATCH", "WARNING", "COUNTER-FLOW", 74.0, 2.95),
                 ("SAFE", "WATCH", "NORMAL", 44.0, 1.65),
                 ("CRITICAL", "SAFE", "NORMAL", 21.0, 0.72),
             ],
-            format_func=lambda x: f"{x[0]} → {x[1]} ({x[2]}) · Risk {x[3]:.0f}",
+            format_func=lambda x: {
+                ("SAFE", "WARNING", "SURGE", 68.0, 2.75): "High Crowd (Important Alert)",
+                ("WARNING", "CRITICAL", "BOTTLENECK", 89.0, 4.35): "Urgent Overcrowding (Critical)",
+                ("SAFE", "WATCH", "NORMAL", 44.0, 1.65): "Getting Busy (Watch — muted by default)",
+                ("CRITICAL", "SAFE", "NORMAL", 21.0, 0.72): "Zone Clear Again (All Clear)",
+            }[x],
         )
-        t_force = st.checkbox("Notify all enabled zone devices (ignore min severity)", value=False)
+        _preview_router = SmartCrowdRouter(venue)
+        _preview_exits = _preview_router.format_simple_exit_brief(
+            t_zone, last_res.zone_reports, closed_zones=st.session_state["closed_zones"]
+        )
+        st.code(_preview_exits, language=None)
+        t_force = st.checkbox("Send to all zone devices (override Important Only)", value=False)
         btn_sig_col, btn_clr_col = st.columns(2)
         if btn_sig_col.button("📣 Send Alert Signal", type="primary", width="stretch"):
             prev_s, new_s, btag, r_val, d_val = t_trans
             z_name = venue.zone_map()[t_zone].name
+            _act_txt = (
+                "Stop new entries and guide people out immediately."
+                if new_s == "CRITICAL"
+                else ("Slow down entries and guide crowd toward the Best Exit." if new_s == "WARNING" else "Zone is safe. Resume normal flow.")
+            )
             sent = coord_mgr.dispatch_zone_signal(
                 session_id=st.session_state["session_id"],
                 zone_id=t_zone,
@@ -1985,14 +2055,15 @@ with tab_coord:
                 risk_score=r_val,
                 density_ppm2=d_val,
                 behavior_tag=btag,
-                action_text=f"Respond to {t_zone} ({z_name}) {new_s} condition; follow CrowdPulse diversion route.",
+                action_text=_act_txt,
                 force_all=t_force,
+                exit_brief="" if new_s == "SAFE" else _preview_exits,
             )
             if sent:
-                st.success(f"Dispatched **{sent[0].signal_pattern}** signal to **{len(sent)}** coordinator device(s) in **{t_zone}**!")
+                st.success(f"Sent simple alert + exit guide to **{len(sent)}** coordinator(s) in **{t_zone}**!")
                 st.rerun()
             else:
-                st.warning(f"No enabled coordinators in {t_zone} matched severity `{new_s}`. Add a device or lower its sensitivity.")
+                st.warning(f"No coordinators in {t_zone} receive `{new_s}` alerts (Important Only mode keeps minor alerts quiet).")
         if btn_clr_col.button("✅ Send Zone Clear", width="stretch", help="Broadcast an ALL_CLEAR stand-down message to all enabled coordinators in the selected zone."):
             z_name = venue.zone_map()[t_zone].name
             z_rep = last_res.zone_reports.get(t_zone)

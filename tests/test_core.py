@@ -468,11 +468,30 @@ def test_evacuation_assistant_and_pdf_reports(tmp_path: Path) -> None:
         for z in venue.zones
     }
     exits = router.get_exit_statuses(reps, closed_zones={"Z3"})
-    assert any(e["exit_id"] == "Z3" and e["status"] == "BLOCKED" for e in exits)
+    assert any(e["exit_id"] == "Z3" and e["status"] == "CLOSED" for e in exits)
     alt = router.find_alternative_routes("Z2", reps, closed_zones={"Z3"}, k=3)
     assert len(alt) >= 1 and all(r["target_exit"] != "Z3" for r in alt)
+    assert "BEST (SAFER & SHORTER)" in alt[0]["rank_label"]
+    assert 0.0 <= alt[0]["safety_score"] <= 100.0 and alt[0]["walk_time_label"]
+    brief = router.format_simple_exit_brief("Z2", reps, closed_zones={"Z3"})
+    assert "Best Exit:" in brief and "Path:" in brief
     plan = router.zone_evacuation_plan(reps, closed_zones={"Z3"})
     assert len(plan) == len(venue.zones)
+    assert "Best Exit" in plan[0] and "Walk Time" in plan[0]
+
+    # Verify a dangerously crowded shortcut loses to a safer detour when balancing safety & distance
+    reps_detour = dict(reps)
+    reps_detour["Z5"] = ZoneRiskReport(
+        zone_id="Z5", zone_name="Central Plaza", risk_score=94.0,
+        risk_level="CRITICAL", risk_color="#EF4444", density_ppm2=4.2, count=65,
+        los_grade="F", los_label="Critical", crowd_pressure=3.8, mean_speed_mps=0.3,
+        direction_entropy=0.9, counter_flow_score=0.8, stagnation_score=0.8,
+        net_inflow_rate=1.5, anomaly_score=0.9, behavior_tag="PANIC",
+        trend_per_min=8.0, eta_critical_sec=0, components={}, forecasts=[],
+    )
+    detour_routes = router.find_alternative_routes("Z2", reps_detour, closed_zones=set(), k=3, safety_weight=0.75)
+    assert len(detour_routes) >= 1
+    assert "Z5" not in detour_routes[0]["path"]
 
     # PDF generation verification (single incident + executive session)
     inc_pdf = generate_incident_pdf(
@@ -857,30 +876,32 @@ def test_citizens_eye_free_area_blur_enhance_and_onnx(tmp_path: Path) -> None:
     assert abs((vres.occupied_area_pct + vres.free_area_pct) - 100.0) <= 0.2
 
 
-def test_coordinator_otp_invites_and_event_venue_builder(tmp_path: Path) -> None:
+def test_coordinator_email_password_invites_and_event_venue_builder(tmp_path: Path) -> None:
     from core.auth import CoordinatorAuthManager, build_invite_link
     from core.event_manager import build_venue_from_event, generate_default_exits, generate_default_zones
 
     db = CrowdDatabase(db_path=tmp_path / "auth_ev.db")
     auth = CoordinatorAuthManager(db=db)
 
-    # 1. Request OTP (demo fallback when no ntfy topic)
-    req = auth.request_otp("lead@festival.org")
-    assert req["ok"] and req["channel"] == "demo" and len(req["demo_otp"]) == 6
+    # Confirm OTP system has been completely removed
+    assert not hasattr(auth, "request_otp")
+    assert not hasattr(auth, "verify_otp_and_login")
 
-    # Wrong OTP fails
-    bad = auth.verify_otp_and_login("lead@festival.org", "000000" if req["demo_otp"] != "000000" else "999999")
-    assert not bad["ok"]
+    # 1. Invalid email / short password rejected
+    assert not auth.register_with_password("not-an-email", "secret123")["ok"]
+    assert not auth.register_with_password("short@crowd.org", "123")["ok"]
 
-    # Correct OTP succeeds and creates OWNER account
-    ok = auth.verify_otp_and_login("lead@festival.org", req["demo_otp"], display_name="Neha Lead")
+    # 2. Email & Password OWNER signup, duplicate rejection, wrong password rejection, login & hash stripping
+    ok = auth.register_with_password("lead@festival.org", "leadpass99", display_name="Neha Lead")
     assert ok["ok"] and ok["account"]["role"] == "OWNER"
+    assert "password_hash" not in ok["account"] and "password_salt" not in ok["account"]
+    assert not auth.register_with_password("lead@festival.org", "otherpass99")["ok"]
+    assert not auth.login_with_password("lead@festival.org", "wrongpw")["ok"]
+    login_ok = auth.login_with_password("lead@festival.org", "leadpass99")
+    assert login_ok["ok"] and login_ok["account"]["display_name"] == "Neha Lead"
+    assert "password_hash" not in login_ok["account"]
 
-    # Reusing the same OTP must be rejected
-    replay = auth.verify_otp_and_login("lead@festival.org", req["demo_otp"])
-    assert not replay["ok"]
-
-    # 2. Create full event with zones, exits, ntfy topic & camera feeds
+    # 3. Create full event with zones, exits, ntfy topic & camera feeds
     zones = generate_default_zones(4, total_area_m2=160.0, num_exits=2)
     exits = generate_default_exits(2)
     db.upsert_registered_event(
@@ -908,30 +929,18 @@ def test_coordinator_otp_invites_and_event_venue_builder(tmp_path: Path) -> None
     v = build_venue_from_event(ev)
     assert len(v.zones) == 4 and any(z.is_exit for z in v.zones) and len(v.corridors) >= 3
 
-    # 3. Invite another coordinator by code / link
+    # 4. Invite another coordinator by code / link using Email & Password
     inv = auth.create_invite("EV-TEST1", created_by="lead@festival.org", role="COORDINATOR", max_uses=1, valid_hours=24)
     assert inv["invite_code"].startswith("CP-")
     assert inv["invite_code"] in build_invite_link(inv["invite_code"])
     assert auth.validate_invite_code(inv["invite_code"])["ok"]
 
-    j_req = auth.request_otp("+91 9876543210")
-    j_ok = auth.verify_otp_and_login("+91 9876543210", j_req["demo_otp"], display_name="Arjun", invite_code=inv["invite_code"])
+    j_ok = auth.register_with_password(
+        "arjun@festival.org", "arjunpass99", display_name="Arjun", invite_code=inv["invite_code"]
+    )
     assert j_ok["ok"] and j_ok["joined_event_id"] == "EV-TEST1"
     # max_uses=1 must now reject second use
     assert not auth.validate_invite_code(inv["invite_code"])["ok"]
-
-    # 4. Email & Password signup, login, wrong password, OTP-to-password upgrade & hash stripping
-    pw_reg = auth.register_with_password("coord@crowd.org", "secret123", display_name="Maya")
-    assert pw_reg["ok"] and "password_hash" not in pw_reg["account"] and "password_salt" not in pw_reg["account"]
-    assert not auth.register_with_password("coord@crowd.org", "otherpass")["ok"]  # duplicate
-    assert not auth.login_with_password("coord@crowd.org", "wrongpw")["ok"]
-    pw_ok = auth.login_with_password("coord@crowd.org", "secret123")
-    assert pw_ok["ok"] and pw_ok["account"]["display_name"] == "Maya"
-    # OTP-created account can add a password via Create Account
-    upg = auth.register_with_password("lead@festival.org", "leadpass99")
-    assert upg["ok"] and auth.login_with_password("lead@festival.org", "leadpass99")["ok"]
-    # Short password rejected
-    assert not auth.register_with_password("short@crowd.org", "123")["ok"]
 
 
 def test_camera_angle_and_perspective_free_space() -> None:

@@ -60,12 +60,12 @@ RISK_WEIGHTS = {
     "anomaly": 0.06,
 }
 
-# Alerting thresholds & hysteresis (aligned 1:1 with RISK_BANDS)
+# Alerting thresholds & hysteresis (aligned 1:1 with RISK_BANDS, tuned to prevent alert spam)
 DEFAULT_WATCH_THRESHOLD = 35.0
 DEFAULT_WARNING_THRESHOLD = 60.0
 DEFAULT_CRITICAL_THRESHOLD = 80.0
-ALERT_COOLDOWN_SECONDS = 12.0
-HYSTERESIS_MARGIN = 6.0
+ALERT_COOLDOWN_SECONDS = 60.0
+HYSTERESIS_MARGIN = 10.0
 
 # Theme palette (Dark tactical command center)
 THEME = {

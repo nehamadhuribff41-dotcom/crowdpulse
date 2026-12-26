@@ -73,7 +73,7 @@ def generate_pairing_code(zone_id: str) -> str:
 class CoordinatorManager:
     """Tracks zone condition transitions and pushes targeted signals to zone coordinators (2–8/zone)."""
 
-    def __init__(self, db: CrowdDatabase, cooldown_sec: float = 6.0):
+    def __init__(self, db: CrowdDatabase, cooldown_sec: float = 45.0):
         self.db = db
         self.cooldown_sec = cooldown_sec
         # Track last known condition per zone: zone_id -> (risk_level, behavior_tag)
@@ -97,7 +97,7 @@ class CoordinatorManager:
         device_label: str,
         channel: str = "in_app_pager",
         endpoint: str = "",
-        min_severity: str = "WATCH",
+        min_severity: str = "WARNING",
     ) -> dict[str, Any]:
         cid = f"coord_{uuid.uuid4().hex[:7]}"
         pairing_code = generate_pairing_code(zone_id)
@@ -165,9 +165,11 @@ class CoordinatorManager:
         reports: dict[str, ZoneRiskReport],
         recommendations_by_zone: dict[str, str],
         elapsed_sec: float,
+        exit_briefs_by_zone: Optional[dict[str, str]] = None,
     ) -> list[DispatchEvent]:
-        """Detect zone condition changes and send targeted alerts (plus ALL_CLEAR after warnings)."""
+        """Detect important zone condition changes and send short, clear alerts (plus ALL_CLEAR after warnings)."""
         events: list[DispatchEvent] = []
+        briefs = exit_briefs_by_zone or {}
         for zid, rep in reports.items():
             cur_state = (rep.risk_level, rep.behavior_tag)
             prev_state = self._last_zone_state.get(zid)
@@ -186,29 +188,40 @@ class CoordinatorManager:
                 self._warned_since[zid] = ("CRITICAL", self._warned_since[zid][1])
 
             level_changed = prev_state[0] != cur_state[0]
-            behavior_changed = prev_state[1] != cur_state[1] and cur_state[1] in {
-                "PANIC", "COUNTER-FLOW", "BOTTLENECK", "SURGE"
-            }
+            # Only treat PANIC / BOTTLENECK as urgent standalone behavior shifts
+            urgent_behavior = (
+                prev_state[1] != cur_state[1]
+                and cur_state[1] in {"PANIC", "BOTTLENECK"}
+            )
+            is_clearing_after_warning = cur_state[0] == "SAFE" and zid in self._warned_since
 
-            if not (level_changed or behavior_changed):
+            if not (level_changed or urgent_behavior or is_clearing_after_warning):
                 continue
 
-            is_clearing_after_warning = cur_state[0] == "SAFE" and zid in self._warned_since
+            # Ignore minor SAFE <-> WATCH chatter unless the device explicitly opts into WATCH/ALL
+            is_important = cur_state[0] in {"WARNING", "CRITICAL"} or urgent_behavior or is_clearing_after_warning
+            if not is_important:
+                # Still remember state change so future escalations are tracked cleanly
+                self._last_zone_state[zid] = cur_state
+                continue
+
             last_t = self._last_dispatch_ts.get(zid, -999.0)
             escalated = SEVERITY_RANK.get(cur_state[0], 0) > SEVERITY_RANK.get(prev_state[0], 0)
             if not escalated and not is_clearing_after_warning and (elapsed_sec - last_t) < self.cooldown_sec:
                 continue
 
-            prev_label = f"{prev_state[0]}" + (f"/{prev_state[1]}" if prev_state[1] != "NORMAL" else "")
-            new_label = f"{cur_state[0]}" + (f"/{cur_state[1]}" if cur_state[1] != "NORMAL" else "")
-            action_text = recommendations_by_zone.get(zid, "Inspect zone immediately and coordinate crowd flow.")
+            prev_label = prev_state[0]
+            new_label = cur_state[0]
+            action_text = recommendations_by_zone.get(zid, "Slow entry and guide crowd to the safest open exit.")
+            exit_brief = briefs.get(zid, "")
             alert_duration_sec: Optional[float] = None
 
             if is_clearing_after_warning:
                 peak_lvl, start_t = self._warned_since.pop(zid)
                 alert_duration_sec = max(0.0, elapsed_sec - start_t)
-                prev_label = peak_lvl if prev_state[0] == "WATCH" else prev_label
-                action_text = "Zone is now clear and safe. You may stand down warning posture and resume normal flow."
+                prev_label = peak_lvl
+                action_text = "Zone is safe again. Reopen normal flow."
+                exit_brief = ""
 
             dispatched = self.dispatch_zone_signal(
                 session_id=session_id,
@@ -223,6 +236,7 @@ class CoordinatorManager:
                 action_text=action_text,
                 is_all_clear=is_clearing_after_warning,
                 alert_duration_sec=alert_duration_sec,
+                exit_brief=exit_brief,
             )
             events.extend(dispatched)
             self._last_zone_state[zid] = cur_state
@@ -238,7 +252,7 @@ class CoordinatorManager:
         risk_score: float,
         density_ppm2: float,
         prev_state: str = "WARNING",
-        note: str = "Zone verified clear. Stand down warning posture and resume normal flow.",
+        note: str = "Zone is safe again. Reopen normal flow.",
     ) -> list[DispatchEvent]:
         """Broadcast a manual ALL_CLEAR / stand-down message to all enabled coordinators in zone_id."""
         dur: Optional[float] = None
@@ -278,8 +292,9 @@ class CoordinatorManager:
         force_all: bool = False,
         is_all_clear: bool = False,
         alert_duration_sec: Optional[float] = None,
+        exit_brief: str = "",
     ) -> list[DispatchEvent]:
-        """Push an alert or ALL_CLEAR signal to every eligible enabled coordinator assigned to zone_id."""
+        """Push a simple, actionable alert or ALL_CLEAR signal to eligible enabled coordinators in zone_id."""
         coords = self.db.list_coordinators(zone_id=zone_id, only_enabled=True)
         if coords.empty:
             return []
@@ -289,26 +304,28 @@ class CoordinatorManager:
             SEVERITY_RANK.get(severity, 0) == 0
             and ("CRITICAL" in prev_state or "WARNING" in prev_state or "WATCH" in prev_state)
         )
-        msg = (
-            f"[{zone_id} {zone_name}] Condition changed: {prev_state} → {new_state} | "
-            f"Risk {risk_score:.0f}/100 | Density {density_ppm2:.2f} p/m² | Signal: {pattern}"
-        )
+        crowd_state = "Very Packed" if density_ppm2 >= 3.0 else ("Packed" if density_ppm2 >= 2.0 else "Busy")
         if is_recovery:
             pattern = "ALL_CLEAR"
-            dur_str = f" (cleared after {alert_duration_sec:.0f}s)" if alert_duration_sec is not None else ""
-            msg = (
-                f"[{zone_id} {zone_name}] ALL CLEAR{dur_str}: {prev_state} → {new_state} | "
-                f"Risk {risk_score:.0f}/100 | Density {density_ppm2:.2f} p/m². Zone is safe."
-            )
+            dur_str = f" after {alert_duration_sec:.0f}s" if alert_duration_sec is not None else ""
+            msg = f"ALL CLEAR — {zone_id} {zone_name} is safe again{dur_str}. Risk {risk_score:.0f}/100."
+            body_text = f"{msg}\nAction: {action_text}"
+        else:
+            sev_word = "URGENT" if severity == "CRITICAL" else ("HIGH CROWD" if severity == "WARNING" else severity)
+            msg = f"{sev_word} — {zone_id} {zone_name} ({crowd_state}, risk {risk_score:.0f}/100)."
+            parts = [msg, f"Do Now: {action_text}"]
+            if exit_brief.strip():
+                parts.append(exit_brief.strip())
+            body_text = "\n".join(parts)
 
         out: list[DispatchEvent] = []
         now_iso = datetime.now(timezone.utc).isoformat()
         ev_rank = SEVERITY_RANK.get(severity, 0)
 
         for _, row in coords.iterrows():
-            min_sev = row["min_severity"] or "WATCH"
+            min_sev = row["min_severity"] or "WARNING"
             # Always deliver ALL_CLEAR stand-down messages so warned coordinators know the zone is safe
-            if not force_all and not is_recovery and ev_rank < SEVERITY_RANK.get(min_sev, 1):
+            if not force_all and not is_recovery and ev_rank < SEVERITY_RANK.get(min_sev, 2):
                 continue
 
             payload = {
@@ -328,18 +345,19 @@ class CoordinatorManager:
                 "behavior_tag": behavior_tag,
                 "message": msg,
                 "action": action_text,
+                "exits": exit_brief,
                 "timestamp": now_iso,
             }
             notif_title = (
-                f"CrowdPulse ALL CLEAR · {zone_id}"
+                f"ALL CLEAR · {zone_id} {zone_name}"
                 if is_recovery
-                else f"CrowdPulse {severity} · {zone_id} ({pattern})"
+                else f"{'URGENT' if severity == 'CRITICAL' else 'ALERT'} · {zone_id} {zone_name}"
             )
             delivery, http_code, latency_ms, _ = self._send_over_channel(
                 channel=row["channel"],
                 endpoint=row["endpoint"] or "",
                 title=notif_title,
-                body=f"{msg}\nAction: {action_text}",
+                body=body_text,
                 severity=severity,
                 payload=payload,
             )

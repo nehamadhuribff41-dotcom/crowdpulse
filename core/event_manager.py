@@ -330,31 +330,31 @@ def render_coordinator_login_panel(
     auth: CoordinatorAuthManager,
     prefill_invite: str = "",
 ) -> bool:
-    """Render Coordinator Login with Email & Password, OTP (ntfy / Demo), and Join-by-Invite."""
+    """Render Coordinator Login using Email & Password only, plus Join-by-Invite."""
     st.markdown(
         """
         <div style="background:linear-gradient(135deg,rgba(0,229,255,0.12),rgba(59,130,246,0.10));
                     border:1px solid rgba(0,229,255,0.35);border-radius:16px;padding:18px 22px;margin-bottom:14px;">
-          <div style="font-size:1.35rem;font-weight:800;color:#F8FAFC;">🔐 Coordinator Login &amp; Event Access</div>
+          <div style="font-size:1.35rem;font-weight:800;color:#F8FAFC;">🔐 Coordinator Login</div>
           <div style="font-size:0.9rem;color:#CBD5E1;margin-top:4px;">
-            Sign in with <strong>Email &amp; Password</strong> (recommended when SMS/email OTP isn't connected),
-            use <strong>OTP Login</strong> (live via <strong>ntfy</strong> mobile push or on-screen Demo OTP),
-            or join an event using an <strong>Invite Code / Link</strong>.
+            Sign in with your <strong>Email &amp; Password</strong> to manage events, alerts, and safe exits —
+            or join an existing team with an <strong>Invite Code / Link</strong>.
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    tab_pw, tab_otp, tab_join = st.tabs(
-        ["📧 Email & Password", "📲 OTP Login (ntfy / Demo)", "🔗 Join with Invite Code / Link"]
+    tab_pw, tab_join = st.tabs(
+        ["📧 Email & Password", "🔗 Join with Invite Code / Link"]
     )
 
-    # ================= OPTION 1: EMAIL & PASSWORD =================
+    # ================= TAB 1: EMAIL & PASSWORD =================
     with tab_pw:
         pw_mode = st.radio(
             "Account Option",
             ["Sign In", "Create Account"],
+            index=0,
             horizontal=True,
             label_visibility="collapsed",
             key="auth_pw_mode",
@@ -364,7 +364,7 @@ def render_coordinator_login_panel(
             pw_email = st.text_input(
                 "Email Address",
                 placeholder="e.g. coordinator@event.org",
-                key="auth_pw_email",
+                key=f"auth_pw_email_{pw_mode}",
             )
             if pw_mode == "Create Account":
                 pw_name = st.text_input(
@@ -373,7 +373,7 @@ def render_coordinator_login_panel(
                     key="auth_pw_name",
                 )
                 pw_ntfy = st.text_input(
-                    "ntfy Topic (optional, for live event alerts)",
+                    "ntfy Topic (optional, for phone alerts)",
                     placeholder="e.g. crowdpulse-neha",
                     key="auth_pw_ntfy",
                 )
@@ -385,7 +385,7 @@ def render_coordinator_login_panel(
                 "Password",
                 type="password",
                 placeholder="Minimum 6 characters",
-                key="auth_pw_pass",
+                key=f"auth_pw_pass_{pw_mode}",
             )
             if pw_mode == "Create Account":
                 pw_confirm = st.text_input(
@@ -394,7 +394,7 @@ def render_coordinator_login_panel(
                     placeholder="Re-enter password",
                     key="auth_pw_confirm",
                 )
-                if st.button("🚀 Create Account & Open Coordinator Menu", type="primary", width="stretch", key="auth_pw_signup_btn"):
+                if st.button("🚀 Create Account", type="primary", width="stretch", key="auth_pw_signup_btn"):
                     if pw_pass != pw_confirm:
                         st.error("Passwords do not match.")
                     else:
@@ -409,6 +409,7 @@ def render_coordinator_login_panel(
                         else:
                             st.session_state["coord_auth"] = rr["account"]
                             st.session_state["show_login"] = False
+                            st.session_state.pop("auth_pw_mode", None)
                             if rr.get("joined_event_id"):
                                 st.session_state["active_event_id"] = rr["joined_event_id"]
                             st.query_params.pop("invite", None)
@@ -417,13 +418,14 @@ def render_coordinator_login_panel(
                             st.rerun()
                             return True
             else:
-                if st.button("🔓 Sign In & Open Coordinator Menu", type="primary", width="stretch", key="auth_pw_login_btn"):
+                if st.button("🔓 Sign In", type="primary", width="stretch", key="auth_pw_login_btn"):
                     lr = auth.login_with_password(email=pw_email, password=pw_pass)
                     if not lr["ok"]:
                         st.error(lr["error"])
                     else:
                         st.session_state["coord_auth"] = lr["account"]
                         st.session_state["show_login"] = False
+                        st.session_state.pop("auth_pw_mode", None)
                         if lr.get("joined_event_id"):
                             st.session_state["active_event_id"] = lr["joined_event_id"]
                         st.query_params.pop("invite", None)
@@ -431,79 +433,9 @@ def render_coordinator_login_panel(
                         st.success(f"Welcome back, **{lr['account']['display_name']}**!")
                         st.rerun()
                         return True
-                st.caption("Passwords are stored as salted **PBKDF2-SHA256** hashes (never plaintext).")
+                st.caption("Passwords are securely hashed with salted **PBKDF2-SHA256** (never stored in plaintext).")
 
-    # ================= OPTION 2: OTP LOGIN (NTFY PUSH OR DEMO FALLBACK) =================
-    with tab_otp:
-        st.caption(
-            "ℹ️ **Where does the OTP go?** SMS and email OTP gateways are not configured on this server yet. "
-            "Enter an **ntfy** mobile topic to receive a **real live push OTP** in the free ntfy app — otherwise an on-screen **Demo OTP** is shown. "
-            "If OTP doesn't reach you, switch to the **📧 Email & Password** tab."
-        )
-        lc1, lc2 = st.columns([1.2, 1.0])
-        with lc1:
-            ident = st.text_input(
-                "Phone Number or Email",
-                placeholder="e.g. +91 9876543210 or lead@event.org",
-                key="auth_login_ident",
-            )
-            disp_name = st.text_input(
-                "Your Name (optional for returning users)",
-                placeholder="e.g. Neha Sharma",
-                key="auth_login_name",
-            )
-            ntfy_in = st.text_input(
-                "ntfy Topic for Live OTP Push (optional)",
-                placeholder="e.g. crowdpulse-neha-otp (leave blank for Demo OTP)",
-                key="auth_login_ntfy",
-                help="Subscribe to this topic in the free ntfy mobile app to receive your real 6-digit OTP push notification.",
-            )
-            if st.button("📨 Send 6-Digit OTP", type="primary", width="stretch", key="auth_send_otp_btn"):
-                res = auth.request_otp(ident, ntfy_topic=ntfy_in, purpose="login")
-                if not res["ok"]:
-                    st.error(res["error"])
-                else:
-                    st.session_state["auth_otp_meta"] = res
-                    st.toast("OTP generated!")
-        with lc2:
-            meta = st.session_state.get("auth_otp_meta")
-            if meta:
-                if meta.get("channel") == "ntfy":
-                    st.success(f"📡 {meta['detail']}")
-                else:
-                    st.info(f"ℹ️ {meta['detail']}")
-                    if meta.get("demo_otp"):
-                        st.markdown(
-                            f"<div style='background:#0F172A;border:2px dashed #00E5FF;border-radius:12px;"
-                            f"padding:14px;text-align:center;margin-bottom:10px;'>"
-                            f"<div style='font-size:0.75rem;color:#94A3B8;text-transform:uppercase;'>Demo OTP (valid {meta['expires_minutes']} min)</div>"
-                            f"<div style='font-size:2rem;font-weight:900;letter-spacing:0.25em;color:#00E5FF;'>{meta['demo_otp']}</div>"
-                            f"</div>",
-                            unsafe_allow_html=True,
-                        )
-            otp_val = st.text_input("Enter 6-Digit OTP", max_chars=6, placeholder="123456", key="auth_verify_otp")
-            if st.button("✅ Verify OTP & Open Coordinator Menu", type="primary", width="stretch", key="auth_verify_btn"):
-                vr = auth.verify_otp_and_login(
-                    identifier=ident or (meta["identifier"] if meta else ""),
-                    otp_input=otp_val,
-                    display_name=disp_name,
-                    ntfy_topic=ntfy_in,
-                )
-                if not vr["ok"]:
-                    st.error(vr["error"])
-                else:
-                    st.session_state["coord_auth"] = vr["account"]
-                    st.session_state["show_login"] = False
-                    st.session_state.pop("auth_otp_meta", None)
-                    if vr.get("joined_event_id"):
-                        st.session_state["active_event_id"] = vr["joined_event_id"]
-                    st.query_params.pop("invite", None)
-                    st.query_params.pop("view", None)
-                    st.success(f"Welcome, **{vr['account']['display_name']}**!")
-                    st.rerun()
-                    return True
-
-    # ================= OPTION 3: JOIN WITH INVITE CODE / LINK =================
+    # ================= TAB 2: JOIN WITH INVITE CODE / LINK =================
     with tab_join:
         inv_code_in = st.text_input(
             "Event Invite Code",
@@ -520,80 +452,34 @@ def render_coordinator_login_panel(
             else:
                 st.error(chk["error"])
 
-        join_method = st.radio(
-            "Verification Method",
-            ["Email & Password", "6-Digit OTP (ntfy / Demo)"],
-            horizontal=True,
-            key="auth_join_method",
-        )
         jc1, jc2 = st.columns(2)
-        j_ident = jc1.text_input("Your Email or Phone", placeholder="arjun@event.org", key="auth_join_ident")
+        j_ident = jc1.text_input("Your Email Address", placeholder="arjun@event.org", key="auth_join_ident")
         j_name = jc2.text_input("Your Full Name", placeholder="e.g. Arjun Rao", key="auth_join_name")
+        jp1, jp2 = st.columns(2)
+        j_pw = jp1.text_input("Create Password (or enter existing)", type="password", key="auth_join_pw")
+        j_ntfy_pw = jp2.text_input("Your ntfy Topic (optional, for phone alerts)", placeholder="e.g. crowdpulse-arjun", key="auth_join_ntfy_pw")
 
-        if join_method == "Email & Password":
-            j_pw = st.text_input("Create Password (or enter existing)", type="password", key="auth_join_pw")
-            j_ntfy_pw = st.text_input("Your ntfy Topic (optional, for alerts)", placeholder="e.g. crowdpulse-arjun", key="auth_join_ntfy_pw")
-            if st.button("🚀 Join Event with Email & Password", type="primary", key="auth_join_pw_btn"):
-                chk = auth.validate_invite_code(inv_code_in)
-                if not chk["ok"]:
-                    st.error(chk["error"])
+        if st.button("🚀 Join Event & Sign In", type="primary", width="stretch", key="auth_join_pw_btn"):
+            chk = auth.validate_invite_code(inv_code_in)
+            if not chk["ok"]:
+                st.error(chk["error"])
+            else:
+                existing_j = db.get_coordinator_account_by_identifier(normalize_identifier(j_ident))
+                if existing_j and str(existing_j.get("password_hash", "")).strip():
+                    vr = auth.login_with_password(j_ident, j_pw, invite_code=inv_code_in)
                 else:
-                    existing_j = db.get_coordinator_account_by_identifier(normalize_identifier(j_ident))
-                    if existing_j and str(existing_j.get("password_hash", "")).strip():
-                        vr = auth.login_with_password(j_ident, j_pw, invite_code=inv_code_in)
-                    else:
-                        vr = auth.register_with_password(
-                            email=j_ident,
-                            password=j_pw,
-                            display_name=j_name,
-                            ntfy_topic=j_ntfy_pw,
-                            invite_code=inv_code_in,
-                        )
-                    if not vr["ok"]:
-                        st.error(vr["error"])
-                    else:
-                        st.session_state["coord_auth"] = vr["account"]
-                        st.session_state["show_login"] = False
-                        if vr.get("joined_event_id"):
-                            st.session_state["active_event_id"] = vr["joined_event_id"]
-                        st.query_params.pop("invite", None)
-                        st.query_params.pop("view", None)
-                        st.rerun()
-                        return True
-        else:
-            j_ntfy = st.text_input("Your ntfy Topic (optional, for live OTP & alerts)", placeholder="e.g. crowdpulse-arjun", key="auth_join_ntfy")
-            if st.button("📨 Send Join OTP", type="primary", key="auth_join_send"):
-                chk = auth.validate_invite_code(inv_code_in)
-                if not chk["ok"]:
-                    st.error(chk["error"])
-                else:
-                    res = auth.request_otp(j_ident, ntfy_topic=j_ntfy, purpose="event invite join")
-                    if not res["ok"]:
-                        st.error(res["error"])
-                    else:
-                        st.session_state["auth_join_otp_meta"] = res
-
-            jmeta = st.session_state.get("auth_join_otp_meta")
-            if jmeta:
-                if jmeta.get("demo_otp"):
-                    st.info(f"Demo OTP for `{jmeta['identifier']}`: **`{jmeta['demo_otp']}`** *(add ntfy topic for live phone push)*")
-                else:
-                    st.success(jmeta["detail"])
-            j_otp = st.text_input("Enter 6-Digit Join OTP", max_chars=6, key="auth_join_otp")
-            if st.button("🚀 Join Event & Login", type="primary", key="auth_join_verify"):
-                vr = auth.verify_otp_and_login(
-                    identifier=j_ident or (jmeta["identifier"] if jmeta else ""),
-                    otp_input=j_otp,
-                    display_name=j_name,
-                    ntfy_topic=j_ntfy,
-                    invite_code=inv_code_in,
-                )
+                    vr = auth.register_with_password(
+                        email=j_ident,
+                        password=j_pw,
+                        display_name=j_name,
+                        ntfy_topic=j_ntfy_pw,
+                        invite_code=inv_code_in,
+                    )
                 if not vr["ok"]:
                     st.error(vr["error"])
                 else:
                     st.session_state["coord_auth"] = vr["account"]
                     st.session_state["show_login"] = False
-                    st.session_state.pop("auth_join_otp_meta", None)
                     if vr.get("joined_event_id"):
                         st.session_state["active_event_id"] = vr["joined_event_id"]
                     st.query_params.pop("invite", None)
@@ -601,6 +487,7 @@ def render_coordinator_login_panel(
                     st.rerun()
                     return True
     return False
+
 
 
 def render_event_manager_tab(
@@ -754,7 +641,7 @@ def render_event_manager_tab(
                         device_label=f"ntfy:{clean_ntfy}",
                         channel="ntfy",
                         endpoint=f"https://ntfy.sh/{clean_ntfy}",
-                        min_severity="WATCH",
+                        min_severity="WARNING",
                     )
                 st.session_state["active_event_id"] = new_eid
                 st.session_state["em_selected_event"] = new_eid
@@ -868,7 +755,7 @@ def render_event_manager_tab(
                                 device_label=f"ntfy:{clean_t}",
                                 channel="ntfy",
                                 endpoint=full_ep,
-                                min_severity="WATCH",
+                                min_severity="WARNING",
                             )
                 st.success(f"Saved ntfy topic **`{clean_t}`** and linked alerts for all {len(zones_list)} zones!")
                 st.rerun()
