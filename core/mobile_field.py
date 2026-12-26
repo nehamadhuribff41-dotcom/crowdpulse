@@ -78,6 +78,12 @@ class MobileAnalysisResult:
     blur_score_after: float = 0.0
     enhanced_note: str = ""
     head_rescue_used: bool = False
+    camera_angle_deg: float = 30.0
+    camera_view_type: str = "Elevated"
+    horizon_y_frac: float = 0.0
+    raw_free_area_pct: float = 100.0
+    tiled_used: bool = False
+    tta_used: bool = False
 
 
 def _resize_mobile(img: np.ndarray, max_side: int = MAX_MOBILE_SIDE) -> np.ndarray:
@@ -181,6 +187,133 @@ def compute_full_frame_area_metrics(
     occupied_pct = float(np.clip(occupied_frac * 100.0, 0.0, 100.0))
     free_pct = float(np.clip(100.0 - occupied_pct, 0.0, 100.0))
     return round(occupied_pct, 1), round(free_pct, 1), mask
+
+
+def estimate_camera_angle(
+    frame_bgr: np.ndarray,
+    boxes: list[tuple[int, int, int, int]],
+) -> dict[str, Any]:
+    """Estimate camera pitch angle (0=eye-level, 90=overhead) and walkable horizon from box perspective & edges."""
+    h, w = frame_bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return {"angle_deg": 30.0, "view_type": "Elevated", "horizon_y_frac": 0.12, "perspective_strength": 0.5, "confidence": 0.2}
+
+    persp_strength = 0.45
+    angle_deg = 32.0
+    horizon_frac = 0.12
+    confidence = 0.35
+
+    if len(boxes) >= 3:
+        y2s = np.array([b[3] / float(h) for b in boxes], dtype=np.float32)
+        bhs = np.array([(b[3] - b[1]) / float(h) for b in boxes], dtype=np.float32)
+        bws = np.array([max(1.0, float(b[2] - b[0])) for b in boxes], dtype=np.float32)
+        aspects = np.array([(b[3] - b[1]) / bw for b, bw in zip(boxes, bws)], dtype=np.float32)
+        med_aspect = float(np.median(aspects))
+        med_bh = float(np.median(bhs))
+
+        y_span = float(np.max(y2s) - np.min(y2s))
+        if y_span >= 0.18 and len(boxes) >= 4:
+            # Linear slope of box height vs bottom Y position measures perspective foreshortening
+            slope, intercept = np.polyfit(y2s, bhs, 1)
+            slope_pos = max(0.0, float(slope))
+            # Steep slope -> eye-level/low angle; flat slope -> high-angle/overhead
+            persp_from_slope = float(np.clip(slope_pos / 0.48, 0.0, 1.0))
+            persp_from_aspect = float(np.clip((med_aspect - 1.05) / 1.55, 0.0, 1.0))
+            persp_strength = 0.62 * persp_from_slope + 0.38 * persp_from_aspect
+            # Estimate horizon line where extrapolated person height approaches zero
+            if slope_pos > 0.08:
+                h_est = float(-intercept / slope)
+                horizon_frac = float(np.clip(h_est, 0.0, 0.38))
+            else:
+                horizon_frac = 0.0 if med_aspect < 1.35 else 0.08
+            confidence = float(np.clip(0.55 + min(len(boxes), 25) * 0.015, 0.55, 0.92))
+        else:
+            # Fallback to box aspect ratio + relative size
+            persp_strength = float(np.clip((med_aspect - 1.05) / 1.55, 0.0, 1.0))
+            horizon_frac = 0.0 if (med_aspect < 1.32 or med_bh < 0.08) else float(np.clip(np.min([b[1] for b in boxes]) / float(h) * 0.7, 0.0, 0.30))
+            confidence = 0.48
+
+        angle_deg = float(np.clip(84.0 - persp_strength * 74.0, 6.0, 86.0))
+        # Tiny compact boxes almost always come from high CCTV / drone overhead cameras
+        if med_aspect < 1.25 and med_bh < 0.12:
+            angle_deg = max(angle_deg, 62.0)
+            horizon_frac = min(horizon_frac, 0.05)
+    else:
+        # No/few humans: estimate dominant angle from Canny + Hough edge orientation
+        try:
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            edges = cv2.Canny(gray, 60, 160)
+            lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=48, minLineLength=max(24, min(w, h) // 10), maxLineGap=10)
+            if lines is not None and len(lines) >= 6:
+                ang_list = []
+                for ln in lines[:120]:
+                    x1, y1, x2, y2 = ln[0]
+                    ang = abs(math.degrees(math.atan2(y2 - y1, x2 - x1)))
+                    if ang > 90.0:
+                        ang = 180.0 - ang
+                    ang_list.append(ang)
+                diag_frac = float(np.mean([(18.0 <= a <= 72.0) for a in ang_list]))
+                vert_frac = float(np.mean([(a > 72.0) for a in ang_list]))
+                persp_strength = float(np.clip(0.25 + diag_frac * 0.65 + vert_frac * 0.25, 0.15, 0.90))
+                angle_deg = float(np.clip(78.0 - persp_strength * 62.0, 12.0, 78.0))
+                horizon_frac = 0.16 if angle_deg < 35.0 else (0.06 if angle_deg < 55.0 else 0.0)
+                confidence = 0.38
+        except Exception:
+            pass
+
+    if angle_deg >= 62.0:
+        view_type = "Overhead"
+    elif angle_deg >= 40.0:
+        view_type = "High-Angle"
+    elif angle_deg >= 20.0:
+        view_type = "Elevated"
+    else:
+        view_type = "Eye-Level"
+
+    return {
+        "angle_deg": round(angle_deg, 1),
+        "view_type": view_type,
+        "horizon_y_frac": round(horizon_frac, 3),
+        "perspective_strength": round(persp_strength, 3),
+        "confidence": round(confidence, 2),
+    }
+
+
+def compute_perspective_free_area(
+    boxes: list[tuple[int, int, int, int]],
+    frame_w: int,
+    frame_h: int,
+    angle_info: dict[str, Any],
+) -> tuple[float, float, float, float]:
+    """Compute perspective-adjusted walkable occupied/free % alongside raw full-frame %.
+
+    Masks out non-walkable sky/ceiling above the estimated horizon line and weights
+    walkable rows inversely by depth so close-up foreground people don't distort density.
+    Returns (walkable_occ_pct, walkable_free_pct, raw_occ_pct, raw_free_pct).
+    """
+    raw_occ, raw_free, mask = compute_full_frame_area_metrics(boxes, frame_w, frame_h)
+    mh, mw = mask.shape[:2]
+    h_frac = float(np.clip(angle_info.get("horizon_y_frac", 0.0), 0.0, 0.42))
+    persp = float(np.clip(angle_info.get("perspective_strength", 0.0), 0.0, 1.0))
+
+    if mh <= 2 or (h_frac < 0.03 and persp < 0.20):
+        return raw_occ, raw_free, raw_occ, raw_free
+
+    hy = int(np.clip(round(mh * h_frac), 0, mh - 2))
+    floor_mask = mask[hy:, :]
+    fh = floor_mask.shape[0]
+    # Depth weighting: near bottom (foreground) occupies larger pixels for same ground footprint
+    # so weight bottom rows gently lower than farther walkable rows (bounded 0.55..1.45)
+    y_norm = np.linspace(0.0, 1.0, fh, dtype=np.float32)  # 0 = far horizon, 1 = close foreground
+    exponent = 0.25 + 0.55 * persp
+    row_w = (1.0 / ((y_norm + 0.42) ** exponent)).astype(np.float32)
+    row_w = row_w / max(1e-6, float(np.mean(row_w)))
+
+    weighted_occ = float(np.sum(floor_mask.mean(axis=1) * row_w))
+    weighted_tot = float(np.sum(row_w))
+    walk_occ = float(np.clip((weighted_occ / max(1e-6, weighted_tot)) * 100.0, 0.0, 100.0))
+    walk_free = float(np.clip(100.0 - walk_occ, 0.0, 100.0))
+    return round(walk_occ, 1), round(walk_free, 1), raw_occ, raw_free
 
 
 def _build_full_frame_heatmap(
@@ -526,14 +659,21 @@ class MobileCrowdAnalyzer:
         self,
         coco_net: Any,
         frame_bgr: np.ndarray,
-        person_conf: float = 0.22,
+        person_conf: float = 0.21,
     ) -> list[tuple[tuple[int, int, int, int], float]]:
-        """2x2 overlapping tiled inference so small/distant humans appear ~2x larger to YOLOv8n."""
+        """Adaptive 2x2 (or 3x2 on wide scenes) overlapping tiled inference for distant/overhead humans."""
         h, w = frame_bgr.shape[:2]
-        tw = int(w * 0.58)
-        th = int(h * 0.58)
-        xs = [0, max(0, w - tw)]
-        ys = [0, max(0, h - th)]
+        aspect = w / max(1.0, float(h))
+        if aspect >= 1.55 and w >= 720:
+            tw = int(w * 0.44)
+            th = int(h * 0.58)
+            xs = [0, max(0, (w - tw) // 2), max(0, w - tw)]
+            ys = [0, max(0, h - th)]
+        else:
+            tw = int(w * 0.58)
+            th = int(h * 0.58)
+            xs = [0, max(0, w - tw)]
+            ys = [0, max(0, h - th)]
         collected: list[tuple[tuple[int, int, int, int], float]] = []
         for oy in ys:
             for ox in xs:
@@ -542,22 +682,24 @@ class MobileCrowdAnalyzer:
                 coco_net.setInput(blob)
                 preds = coco_net.forward()[0].T
                 collected.extend(
-                    self._decode_scored(preds, preds[:, 4], person_conf, scale, px, py, tile_w, tile_h, min_w=10, min_h=12, ox=ox, oy=oy)
+                    self._decode_scored(preds, preds[:, 4], person_conf, scale, px, py, tile_w, tile_h, min_w=9, min_h=11, ox=ox, oy=oy)
                 )
         return collected
 
     def _detect_onnx_hybrid(
         self,
         frame_bgr: np.ndarray,
-        person_conf: float = 0.18,
-        head_conf: float = 0.48,
+        person_conf: float = 0.16,
+        head_conf: float = 0.46,
         dense_head_assist: bool = False,
         allow_tiled_rescue: bool = True,
-    ) -> tuple[list[tuple[int, int, int, int]], int, str, bool]:
-        """Run YOLOv8n ONNX person + screen suppression + auto tiled rescue + auto head rescue."""
+        allow_flip_tta: bool = False,
+    ) -> tuple[list[tuple[int, int, int, int]], int, str, bool, dict[str, Any], bool, bool]:
+        """Run YOLOv8n ONNX person + screen suppression + adaptive tiling + flip TTA + angle-aware head rescue."""
         coco_net, stft_net = self._ensure_onnx_nets()
         if coco_net is None:
-            return [], 0, "", False
+            ang = estimate_camera_angle(frame_bgr, [])
+            return [], 0, "", False, ang, False, False
 
         h, w = frame_bgr.shape[:2]
         blob, scale, px, py, _, _ = self._letterbox(frame_bgr, imgsz=640)
@@ -574,21 +716,60 @@ class MobileCrowdAnalyzer:
             iou_th=0.45,
         )
 
-        # Auto 2x2 tiled rescue if full-frame found few people (helps wide/distant/aerial videos!)
+        # Initial angle hint from full-frame detections (used to choose adaptive tiling & head rescue)
+        init_boxes = _nms_merge(scored_persons, iou_th=0.45)
+        init_angle = estimate_camera_angle(frame_bgr, init_boxes)
+        avg_bh_init = float(np.mean([(b[3] - b[1]) / max(1.0, float(h)) for b in init_boxes])) if init_boxes else 0.25
+
+        # Optional horizontal-flip TTA on blurry/low-res enhanced frames to recover profile/occluded people
+        tta_used = False
+        if allow_flip_tta and len(init_boxes) <= 30:
+            flip_bgr = cv2.flip(frame_bgr, 1)
+            fblob, fscale, fpx, fpy, _, _ = self._letterbox(flip_bgr, imgsz=640)
+            coco_net.setInput(fblob)
+            fpreds = coco_net.forward()[0].T
+            f_decoded = self._decode_scored(fpreds, fpreds[:, 4], max(0.20, person_conf + 0.04), fscale, fpx, fpy, w, h, min_w=8, min_h=10)
+            for (fx1, fy1, fx2, fy2), sc in f_decoded:
+                scored_persons.append(((max(0, w - 1 - fx2), fy1, min(w - 1, w - 1 - fx1), fy2), sc * 0.96))
+            if f_decoded:
+                tta_used = True
+
+        # Adaptive tiled rescue (2x2 or 3x2 on wide scenes) for small/distant/overhead crowds
         tiled_used = False
-        initial_cnt = len(_nms_merge(scored_persons, iou_th=0.45))
-        if allow_tiled_rescue and initial_cnt <= 5 and max(h, w) >= 480:
-            tiled_items = self._run_coco_tiled(coco_net, frame_bgr, person_conf=0.24)
+        need_tiles = (
+            len(init_boxes) <= 14
+            or avg_bh_init < 0.14
+            or init_angle["view_type"] in {"High-Angle", "Overhead"}
+        )
+        if allow_tiled_rescue and need_tiles and max(h, w) >= 480:
+            tiled_items = self._run_coco_tiled(coco_net, frame_bgr, person_conf=0.22)
             if tiled_items:
                 scored_persons.extend(tiled_items)
                 tiled_used = True
 
-        person_boxes = _nms_merge(scored_persons, iou_th=0.45)
+        # Suppress any stray person box fully inside a detected screen/monitor
+        filtered_persons: list[tuple[tuple[int, int, int, int], float]] = []
+        for (px1, py1, px2, py2), sc in scored_persons:
+            pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
+            in_sys = any(sx1 <= pcx <= sx2 and sy1 <= pcy <= sy2 and (px2 - px1) * (py2 - py1) <= 0.85 * max(1, (sx2 - sx1) * (sy2 - sy1)) for sx1, sy1, sx2, sy2 in system_boxes)
+            if not in_sys:
+                filtered_persons.append(((px1, py1, px2, py2), sc))
+        person_boxes = _nms_merge(filtered_persons, iou_th=0.44)
 
-        # Automatic head rescue for overhead/aerial/packed videos where COCO finds <= 2 people
-        # (OR opt-in dense_head_assist for packed outdoor crowds), ALWAYS excluding TVs/monitors/laptops!
+        # Refine camera angle from merged detections
+        angle_info = estimate_camera_angle(frame_bgr, person_boxes)
+
+        # Angle-aware head rescue: trigger for overhead/high-angle shots with < 18 COCO people
+        # OR any non-blank frame where COCO finds <= 3 people (or opt-in dense_head_assist)
         mean_luma = float(np.mean(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)))
-        auto_rescue = (len(person_boxes) <= 2) and (mean_luma > 18.0) and (stft_net is not None)
+        auto_rescue = (
+            mean_luma > 18.0
+            and stft_net is not None
+            and (
+                len(person_boxes) <= 3
+                or (angle_info["view_type"] in {"High-Angle", "Overhead"} and len(person_boxes) < 18)
+            )
+        )
         use_heads = (dense_head_assist or auto_rescue) and (stft_net is not None)
         extra_heads: list[tuple[int, int, int, int]] = []
         head_rescue_used = False
@@ -615,23 +796,30 @@ class MobileCrowdAnalyzer:
                 head_rescue_used = True
 
         all_people = person_boxes + extra_heads
+        if extra_heads:
+            angle_info = estimate_camera_angle(frame_bgr, all_people)
+
+        tags = ["yolov8n_onnx"]
+        if tiled_used:
+            tags.append("tiled")
+        if tta_used:
+            tags.append("tta")
         if head_rescue_used:
-            backend = "yolov8n_onnx+head_rescue_anon"
+            tags.append("head_rescue")
         elif dense_head_assist and extra_heads:
-            backend = "yolov8n_onnx+heads_anon"
-        elif tiled_used:
-            backend = "yolov8n_onnx_tiled_anon"
-        else:
-            backend = "yolov8n_onnx_person_anon"
-        return all_people, len(system_boxes), backend, head_rescue_used
+            tags.append("heads")
+        tags.append("anon")
+        backend = "_".join(tags)
+        return all_people, len(system_boxes), backend, head_rescue_used, angle_info, tiled_used, tta_used
 
     def _detect_people_anon(
         self,
         frame_bgr: np.ndarray,
         dense_head_assist: bool = False,
         allow_tiled_rescue: bool = True,
-    ) -> tuple[list[tuple[int, int, int, int]], int, str, bool]:
-        """Return (human_boxes, excluded_systems_count, backend_name, head_rescue_used)."""
+        allow_flip_tta: bool = False,
+    ) -> tuple[list[tuple[int, int, int, int]], int, str, bool, dict[str, Any], bool, bool]:
+        """Return (human_boxes, excluded_systems_count, backend_name, head_rescue_used, angle_info, tiled_used, tta_used)."""
         coco_net, _ = self._ensure_onnx_nets()
         if coco_net is not None:
             try:
@@ -639,6 +827,7 @@ class MobileCrowdAnalyzer:
                     frame_bgr,
                     dense_head_assist=dense_head_assist,
                     allow_tiled_rescue=allow_tiled_rescue,
+                    allow_flip_tta=allow_flip_tta,
                 )
             except Exception:
                 pass
@@ -646,17 +835,16 @@ class MobileCrowdAnalyzer:
         yolo = self._try_load_yolo()
         if yolo is not None:
             try:
-                res = yolo.predict(frame_bgr, classes=[0], conf=0.18, imgsz=640, verbose=False)[0]
+                res = yolo.predict(frame_bgr, classes=[0], conf=0.16, imgsz=640, verbose=False)[0]
                 boxes = []
                 if res.boxes is not None:
                     for b in res.boxes.xyxy.cpu().numpy():
                         boxes.append((int(b[0]), int(b[1]), int(b[2]), int(b[3])))
-                return boxes, 0, "yolov8n_person_anon", False
+                return boxes, 0, "yolov8n_person_anon", False, estimate_camera_angle(frame_bgr, boxes), False, False
             except Exception:
                 pass
 
         h, w = frame_bgr.shape[:2]
-        body_boxes: list[tuple[int, int, int, int]] = []
         if self._hog is not None:
             try:
                 rects, weights = self._hog.detectMultiScale(frame_bgr, winStride=(8, 8), padding=(8, 8), scale=1.06)
@@ -665,11 +853,12 @@ class MobileCrowdAnalyzer:
                     sc = float(wt[0]) if hasattr(wt, "__len__") else float(wt)
                     if sc >= 0.40:
                         scored.append(((int(x), int(y), int(min(w - 1, x + bw)), int(min(h - 1, y + bh))), sc))
-                return _nms_merge(scored, iou_th=0.45), 0, "opencv_hog_anon", False
+                boxes = _nms_merge(scored, iou_th=0.45)
+                return boxes, 0, "opencv_hog_anon", False, estimate_camera_angle(frame_bgr, boxes), False, False
             except Exception:
                 pass
 
-        return [], 0, "no_human_model_available", False
+        return [], 0, "no_human_model_available", False, estimate_camera_angle(frame_bgr, []), False, False
 
     def _annotate(
         self,
@@ -680,21 +869,31 @@ class MobileCrowdAnalyzer:
         safety_color_hex: str,
         occupied_pct: float,
         free_pct: float,
+        angle_info: Optional[dict[str, Any]] = None,
     ) -> np.ndarray:
         out = _build_full_frame_heatmap(frame_bgr, boxes, occupied_pct, free_pct, alpha=0.28)
         h, w = out.shape[:2]
         hx = safety_color_hex.lstrip("#")
         col_bgr = (int(hx[4:6], 16), int(hx[2:4], 16), int(hx[0:2], 16))
 
+        # Draw subtle horizon line when camera pitch creates non-walkable sky/ceiling zone
+        ang = angle_info or {}
+        h_frac = float(ang.get("horizon_y_frac", 0.0))
+        if h_frac >= 0.08:
+            hy = int(np.clip(round(h * h_frac), 38, h - 10))
+            for x in range(0, w, 18):
+                cv2.line(out, (x, hy), (min(w - 1, x + 9), hy), (255, 229, 0), 1, cv2.LINE_AA)
+            cv2.putText(out, f"Walkable floor below ({ang.get('view_type', 'Elevated')} ~{ang.get('angle_deg', 30):.0f} deg)", (8, max(50, hy - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 229, 0), 1, cv2.LINE_AA)
+
         for (x1, y1, x2, y2) in boxes:
             cv2.rectangle(out, (x1, y1), (x2, y2), (129, 185, 16), 2)
 
-        # Clean top banner showing People, FULL-FRAME Free Space %, Risk Label & Stampede %
         bar_h = 34
         cv2.rectangle(out, (0, 0), (w, bar_h), (11, 18, 33), -1)
         cv2.line(out, (0, bar_h), (w, bar_h), col_bgr, 2)
-        hud = f"{len(boxes)} People | Free Space: {free_pct:.0f}% | {plain_label} | Stampede: {stampede_pct:.0f}%"
-        cv2.putText(out, hud, (12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (244, 248, 255), 1, cv2.LINE_AA)
+        view_lbl = f"{ang.get('view_type', 'Elevated')} {ang.get('angle_deg', 30):.0f}d" if ang else "Full Frame"
+        hud = f"{len(boxes)} People | {view_lbl} | Free Space: {free_pct:.0f}% | {plain_label} ({stampede_pct:.0f}%)"
+        cv2.putText(out, hud, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (244, 248, 255), 1, cv2.LINE_AA)
         return out
 
     def _score_from_full_frame(
@@ -704,22 +903,23 @@ class MobileCrowdAnalyzer:
         h: int,
         est_area_m2: float,
         risk_flag: str,
-    ) -> tuple[float, float, float, str, str, float, str, str, str, float, float, float]:
-        """Compute physically grounded crowd density & Stampede Risk % using the FULL frame & FREE area."""
+        angle_info: Optional[dict[str, Any]] = None,
+    ) -> tuple[float, float, float, str, str, float, str, str, str, float, float, float, float]:
+        """Compute perspective-corrected walkable free space, crowd density & Stampede Risk %."""
         count = len(boxes)
-        occ_pct, free_pct, _ = compute_full_frame_area_metrics(boxes, w, h)
+        ang = angle_info or {"angle_deg": 35.0, "view_type": "Elevated", "horizon_y_frac": 0.0, "perspective_strength": 0.3}
+        occ_pct, free_pct, raw_occ_pct, raw_free_pct = compute_perspective_free_area(boxes, w, h, ang)
         cluster_p = _compute_clustering_pressure(boxes, w, h)
 
-        # Full-frame occupancy-based density (people per estimated total visible area)
-        # Uses FULL scene area, NEVER shrinking to the crowd's bounding box!
         if count > 0:
             avg_box_h_frac = float(np.mean([(b[3] - b[1]) / max(1.0, float(h)) for b in boxes]))
         else:
             avg_box_h_frac = 0.25
-        # Infer rough full-scene floor area when caller uses default 25 m²:
-        # tiny people (overhead hall/plaza) imply a much larger total area than close-up portraits
+
+        # Infer rough floor area when caller uses default 25 m², incorporating camera pitch angle
         if est_area_m2 == 25.0 and count > 0:
-            inferred_area = float(np.clip((0.18 / max(0.03, avg_box_h_frac)) ** 1.35 * 22.0, 12.0, 220.0))
+            angle_scale = 1.0 + 0.45 * max(0.0, (float(ang.get("angle_deg", 35.0)) - 25.0) / 60.0)
+            inferred_area = float(np.clip((0.18 / max(0.03, avg_box_h_frac)) ** 1.35 * 22.0 * angle_scale, 12.0, 260.0))
         else:
             inferred_area = max(4.0, float(est_area_m2))
         density = float(count) / inferred_area
@@ -727,15 +927,15 @@ class MobileCrowdAnalyzer:
         if count == 0:
             stampede_pct = 0.0
         else:
-            # 1. Full-frame occupied area % (0% free = extreme danger; 90% free = very safe!)
+            # 1. Perspective-adjusted walkable occupied %
             coverage_risk = float(np.clip((occ_pct / 58.0) * 100.0, 0.0, 95.0))
-            # 2. Crowd-to-free-space compression ratio
+            # 2. Crowd-to-free-space compression ratio on the walkable floor plane
             compression_ratio = occ_pct / max(15.0, free_pct)
             compression_risk = float(np.clip(compression_ratio * 60.0, 0.0, 88.0))
-            # 3. Local clustering bonus — DAMPENED by free_area so open halls never falsely spike!
+            # 3. Local clustering bonus dampened by available walkable free space
             free_damp = float(np.clip((100.0 - free_pct) / 45.0, 0.08, 1.0))
             cluster_risk = cluster_p * 100.0 * free_damp
-            # 4. Head-count safety boost ONLY for very dense overhead scenes (small head boxes, high count)
+            # 4. Head-count safety boost for dense high-angle/overhead crowds
             overhead_bonus = 0.0
             if count >= 35 and avg_box_h_frac < 0.12:
                 overhead_bonus = float(np.clip((count - 30) * 0.45, 0.0, 28.0))
@@ -780,6 +980,7 @@ class MobileCrowdAnalyzer:
             occ_pct,
             free_pct,
             round(cluster_p, 2),
+            raw_free_pct,
         )
 
     def analyze_image(
@@ -793,11 +994,16 @@ class MobileCrowdAnalyzer:
         t0 = time.perf_counter()
         work, was_enh, blur_b, blur_a, enh_note = enhance_if_blurry(image_bgr)
         h, w = work.shape[:2]
-        boxes, excluded_sys, backend, head_rescue = self._detect_people_anon(work, dense_head_assist=dense_head_assist)
-        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv, occ_pct, free_pct, cluster_p = (
-            self._score_from_full_frame(boxes, w, h, est_area_m2, risk_flag)
+        boxes, excluded_sys, backend, head_rescue, angle_info, tiled_used, tta_used = self._detect_people_anon(
+            work,
+            dense_head_assist=dense_head_assist,
+            allow_tiled_rescue=True,
+            allow_flip_tta=was_enh,
         )
-        ann = self._annotate(work, boxes, stampede_pct, plain_lbl, s_col, occ_pct, free_pct)
+        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv, occ_pct, free_pct, cluster_p, raw_free_pct = (
+            self._score_from_full_frame(boxes, w, h, est_area_m2, risk_flag, angle_info=angle_info)
+        )
+        ann = self._annotate(work, boxes, stampede_pct, plain_lbl, s_col, occ_pct, free_pct, angle_info=angle_info)
         ms = (time.perf_counter() - t0) * 1000.0
         return MobileAnalysisResult(
             annotated_bgr=ann,
@@ -828,6 +1034,12 @@ class MobileCrowdAnalyzer:
             blur_score_after=blur_a,
             enhanced_note=enh_note,
             head_rescue_used=head_rescue,
+            camera_angle_deg=float(angle_info["angle_deg"]),
+            camera_view_type=str(angle_info["view_type"]),
+            horizon_y_frac=float(angle_info["horizon_y_frac"]),
+            raw_free_area_pct=raw_free_pct,
+            tiled_used=tiled_used,
+            tta_used=tta_used,
         )
 
     def analyze_video_file(
@@ -836,34 +1048,31 @@ class MobileCrowdAnalyzer:
         est_area_m2: float = 25.0,
         area_label: str = "Crowd View",
         risk_flag: str = "NONE",
-        max_samples: int = 12,
+        max_samples: int = 14,
         dense_head_assist: bool = False,
     ) -> MobileAnalysisResult:
-        """Read video sequentially (avoids broken phone VFR seeks), auto-enhance blurry frames, and pick peak crowd frame."""
+        """Read video sequentially, estimate angle + auto-enhance, and pick sharpest representative peak crowd frame."""
         t0 = time.perf_counter()
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise ValueError("Could not open uploaded video clip. Try MP4/MOV/AVI format.")
 
-        # Read up to ~360 frames sequentially, skipping near-black fade-ins, then sample evenly
         total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         stride = max(1, total_est // (max_samples * 2)) if total_est > max_samples * 2 else 1
         candidates: list[np.ndarray] = []
         raw_idx = 0
-        while cap.isOpened() and len(candidates) < max_samples * 2 and raw_idx < 1200:
+        while cap.isOpened() and len(candidates) < max_samples * 2 and raw_idx < 1400:
             ok, raw = cap.read()
             if not ok:
                 break
-            if raw_idx % stride == 0:
-                if float(np.mean(raw)) >= 14.0:  # skip black intro/fade frames
-                    candidates.append(raw)
+            if raw_idx % stride == 0 and float(np.mean(raw)) >= 14.0:
+                candidates.append(raw)
             raw_idx += 1
         cap.release()
 
         if not candidates:
             raise ValueError("No readable video frames found in uploaded clip.")
 
-        # Evenly pick up to max_samples frames
         if len(candidates) > max_samples:
             idxs = np.linspace(0, len(candidates) - 1, max_samples, dtype=int)
             sampled = [candidates[i] for i in idxs]
@@ -874,33 +1083,49 @@ class MobileCrowdAnalyzer:
         best_boxes: list[tuple[int, int, int, int]] = []
         best_enh = (False, 0.0, 0.0, "")
         best_rescue = False
+        best_angle: dict[str, Any] = {"angle_deg": 35.0, "view_type": "Elevated", "horizon_y_frac": 0.0, "perspective_strength": 0.3}
+        best_tiled = False
+        best_tta = False
+        best_score = -1.0
         counts: list[int] = []
-        backend = "yolov8n_onnx_person_anon"
+        backend = "yolov8n_onnx_anon"
         total_excl = 0
 
         for raw in sampled:
             work, was_enh, blur_b, blur_a, enh_note = enhance_if_blurry(raw)
-            boxes, excl, cur_backend, head_rescue = self._detect_people_anon(
+            boxes, excl, cur_backend, head_rescue, angle_info, tiled_used, tta_used = self._detect_people_anon(
                 work,
                 dense_head_assist=dense_head_assist,
                 allow_tiled_rescue=True,
+                allow_flip_tta=False,
             )
             total_excl = max(total_excl, excl)
             counts.append(len(boxes))
-            if best_frame is None or len(boxes) >= len(best_boxes):
+            # Prefer highest crowd count; tie-break by image sharpness
+            cand_score = len(boxes) * 1000.0 + min(blur_a, 500.0)
+            if best_frame is None or cand_score > best_score:
+                best_score = cand_score
                 best_frame = work
                 best_boxes = boxes
                 best_enh = (was_enh, blur_b, blur_a, enh_note)
                 best_rescue = head_rescue
+                best_angle = angle_info
+                best_tiled = tiled_used
+                best_tta = tta_used
                 backend = cur_backend
 
         h, w = best_frame.shape[:2]
         peak_c = max(counts)
-        avg_c = float(np.mean(counts))
-        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv, occ_pct, free_pct, cluster_p = (
-            self._score_from_full_frame(best_boxes, w, h, est_area_m2, risk_flag)
+        if len(counts) >= 5:
+            sorted_c = sorted(counts)
+            avg_c = float(np.mean(sorted_c[1:-1]))
+        else:
+            avg_c = float(np.mean(counts))
+
+        density, risk, s_score, s_lbl, s_col, stampede_pct, feel, plain_lbl, plain_adv, occ_pct, free_pct, cluster_p, raw_free_pct = (
+            self._score_from_full_frame(best_boxes, w, h, est_area_m2, risk_flag, angle_info=best_angle)
         )
-        ann = self._annotate(best_frame, best_boxes, stampede_pct, plain_lbl, s_col, occ_pct, free_pct)
+        ann = self._annotate(best_frame, best_boxes, stampede_pct, plain_lbl, s_col, occ_pct, free_pct, angle_info=best_angle)
         ms = (time.perf_counter() - t0) * 1000.0
         return MobileAnalysisResult(
             annotated_bgr=ann,
@@ -931,6 +1156,12 @@ class MobileCrowdAnalyzer:
             blur_score_after=best_enh[2],
             enhanced_note=best_enh[3],
             head_rescue_used=best_rescue,
+            camera_angle_deg=float(best_angle["angle_deg"]),
+            camera_view_type=str(best_angle["view_type"]),
+            horizon_y_frac=float(best_angle["horizon_y_frac"]),
+            raw_free_area_pct=raw_free_pct,
+            tiled_used=best_tiled,
+            tta_used=best_tta,
         )
 
 

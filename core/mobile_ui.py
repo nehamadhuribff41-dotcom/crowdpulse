@@ -195,6 +195,11 @@ def _render_citizen_results(
 
     if analysis.was_enhanced:
         st.caption(f"✨ **Auto-enhanced blurry/low-res frame** for better accuracy ({_esc(analysis.enhanced_note)})")
+    st.caption(
+        f"📐 **Camera Angle:** `{analysis.camera_view_type}` (~{analysis.camera_angle_deg:.0f}°) "
+        f"• **Walkable Free Space:** `{analysis.free_area_pct:.0f}%`"
+        + (f" *(raw frame: {analysis.raw_free_area_pct:.0f}%, horizon trimmed at {int(analysis.horizon_y_frac * 100)}%)*" if analysis.horizon_y_frac >= 0.05 else "")
+    )
 
     # 3. Event / Zone & Safer Exits — ONLY when inside a GPS-matched registered event!
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
@@ -252,11 +257,11 @@ def _render_citizen_results(
             unsafe_allow_html=True,
         )
 
-    # 4. Annotated Photo (full-frame free-space heatmap + crisp human boxes)
+    # 4. Annotated Photo (perspective-aware free-space heatmap + crisp human boxes)
     st.image(
         cv2.cvtColor(analysis.annotated_bgr, cv2.COLOR_BGR2RGB),
         caption=(
-            f"Detected {analysis.peak_count} people • Free Space: {free_int}%"
+            f"Detected {analysis.peak_count} people • {analysis.camera_view_type} (~{analysis.camera_angle_deg:.0f}°) • Free Space: {free_int}%"
             + (" • Auto-enhanced sharpness" if analysis.was_enhanced else "")
             + (f" • Ignored {analysis.excluded_systems} screen(s)" if analysis.excluded_systems > 0 else "")
         ),
@@ -267,10 +272,11 @@ def _render_citizen_results(
         st.write(
             f"- **Detector engine:** `{analysis.detector_backend}`\n"
             f"- **Analysis speed:** `{analysis.latency_ms:.0f} ms` ({analysis.frames_analyzed} frame(s))\n"
-            f"- **Full-frame coverage:** `{analysis.occupied_area_pct:.1f}%` occupied / `{analysis.free_area_pct:.1f}%` free\n"
+            f"- **Camera angle:** `{analysis.camera_view_type}` (~`{analysis.camera_angle_deg:.1f}°`, horizon `{analysis.horizon_y_frac:.2f}`)\n"
+            f"- **Walkable free space:** `{analysis.occupied_area_pct:.1f}%` occupied / `{analysis.free_area_pct:.1f}%` free (raw frame free: `{analysis.raw_free_area_pct:.1f}%`)\n"
             f"- **Inferred density:** `{analysis.density_ppm2:.2f} p/m²` | **Clustering:** `{int(round(analysis.clustering_pressure * 100))}%`\n"
             f"- **Sharpness (Laplacian):** `{analysis.blur_score_before:.0f}` → `{analysis.blur_score_after:.0f}` (`enhanced={analysis.was_enhanced}`)\n"
-            f"- **Head rescue triggered:** `{analysis.head_rescue_used}` | **Screens filtered:** `{analysis.excluded_systems}`\n"
+            f"- **Adaptive tiling:** `{analysis.tiled_used}` | **Flip TTA:** `{analysis.tta_used}` | **Head rescue:** `{analysis.head_rescue_used}` | **Screens filtered:** `{analysis.excluded_systems}`\n"
             f"- **Privacy:** 100% anonymous — no name, no phone, no facial data stored."
         )
 
@@ -285,7 +291,9 @@ def render_mobile_field_tab(
     closed_zones: Optional[set[str]] = None,
     standalone_citizen: bool = False,
 ) -> None:
-    """Render the Citizen's Eye (zero-info, GPS-aware, zoomable) UI + clean Coordinator Mode."""
+    """Render the Citizen's Eye (zero-info, GPS-aware, camera-angle-aware) UI + clean Coordinator Mode."""
+    from core.event_manager import build_venue_from_event
+
     presets = get_venue_presets()
     gps_lat, gps_lon = _read_gps_from_query()
     matched_event = db.match_event_by_gps(gps_lat, gps_lon) if (gps_lat is not None and gps_lon is not None) else None
@@ -296,6 +304,8 @@ def render_mobile_field_tab(
         ev_vid = str(matched_event.get("venue_id", ""))
         if ev_vid in presets:
             active_venue = presets[ev_vid]
+        elif matched_event.get("zones_json"):
+            active_venue = build_venue_from_event(matched_event)
         matched_zone = estimate_zone_from_gps(matched_event, active_venue, gps_lat, gps_lon)  # type: ignore[arg-type]
 
     # Touch-friendly CSS tweaks scoped cleanly for Citizen's Eye
@@ -323,7 +333,11 @@ def render_mobile_field_tab(
         unsafe_allow_html=True,
     )
 
-    tab_eye, tab_coord_mode = st.tabs(["👁️ Citizen's Eye", "🛠️ Coordinator Mode"])
+    if standalone_citizen:
+        tab_eye = st.container()
+        tab_coord_mode = None
+    else:
+        tab_eye, tab_coord_mode = st.tabs(["👁️ Citizen's Eye", "🛠️ Coordinator Mode"])
 
     # ======================== TAB 1: CITIZEN'S EYE (ZERO PERSONAL INFO) ========================
     with tab_eye:
@@ -442,6 +456,8 @@ def render_mobile_field_tab(
             st.info("No sign-in or details needed — just take a photo or upload an image above and tap **Check Crowd Safety Now**.")
 
     # ======================== TAB 2: COORDINATOR MODE (ORGANIZERS ONLY) ========================
+    if tab_coord_mode is None:
+        return
     with tab_coord_mode:
         st.caption("Organizer tools — citizens do **not** need this section.")
         sub_ev, sub_cam, sub_feed, sub_link = st.tabs(["📍 Event GPS Geofences", "📷 Field Cameras", "📡 Field Reports", "📲 Share Link"])

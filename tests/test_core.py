@@ -857,3 +857,98 @@ def test_citizens_eye_free_area_blur_enhance_and_onnx(tmp_path: Path) -> None:
     assert abs((vres.occupied_area_pct + vres.free_area_pct) - 100.0) <= 0.2
 
 
+def test_coordinator_otp_invites_and_event_venue_builder(tmp_path: Path) -> None:
+    from core.auth import CoordinatorAuthManager, build_invite_link
+    from core.event_manager import build_venue_from_event, generate_default_exits, generate_default_zones
+
+    db = CrowdDatabase(db_path=tmp_path / "auth_ev.db")
+    auth = CoordinatorAuthManager(db=db)
+
+    # 1. Request OTP (demo fallback when no ntfy topic)
+    req = auth.request_otp("lead@festival.org")
+    assert req["ok"] and req["channel"] == "demo" and len(req["demo_otp"]) == 6
+
+    # Wrong OTP fails
+    bad = auth.verify_otp_and_login("lead@festival.org", "000000" if req["demo_otp"] != "000000" else "999999")
+    assert not bad["ok"]
+
+    # Correct OTP succeeds and creates OWNER account
+    ok = auth.verify_otp_and_login("lead@festival.org", req["demo_otp"], display_name="Neha Lead")
+    assert ok["ok"] and ok["account"]["role"] == "OWNER"
+
+    # Reusing the same OTP must be rejected
+    replay = auth.verify_otp_and_login("lead@festival.org", req["demo_otp"])
+    assert not replay["ok"]
+
+    # 2. Create full event with zones, exits, ntfy topic & camera feeds
+    zones = generate_default_zones(4, total_area_m2=160.0, num_exits=2)
+    exits = generate_default_exits(2)
+    db.upsert_registered_event(
+        {
+            "event_id": "EV-TEST1",
+            "event_name": "Temple Maha Utsav",
+            "event_type": "Temple / Religious",
+            "location_label": "Tirupati East Plaza",
+            "venue_id": "ev_EV-TEST1",
+            "center_lat": 13.6288,
+            "center_lon": 79.4192,
+            "radius_m": 400.0,
+            "num_zones": 4,
+            "num_exits": 2,
+            "num_coordinators": 6,
+            "zones_json": zones,
+            "exits_json": exits,
+            "camera_feeds_json": [{"cam_id": "CAM-1", "zone_id": "Z1", "stream_url": "0"}],
+            "ntfy_topic": "crowdpulse-temple-test",
+            "owner_account_id": ok["account"]["account_id"],
+        }
+    )
+    ev = db.get_registered_event("EV-TEST1")
+    assert ev is not None and ev["ntfy_topic"] == "crowdpulse-temple-test"
+    v = build_venue_from_event(ev)
+    assert len(v.zones) == 4 and any(z.is_exit for z in v.zones) and len(v.corridors) >= 3
+
+    # 3. Invite another coordinator by code / link
+    inv = auth.create_invite("EV-TEST1", created_by="lead@festival.org", role="COORDINATOR", max_uses=1, valid_hours=24)
+    assert inv["invite_code"].startswith("CP-")
+    assert inv["invite_code"] in build_invite_link(inv["invite_code"])
+    assert auth.validate_invite_code(inv["invite_code"])["ok"]
+
+    j_req = auth.request_otp("+91 9876543210")
+    j_ok = auth.verify_otp_and_login("+91 9876543210", j_req["demo_otp"], display_name="Arjun", invite_code=inv["invite_code"])
+    assert j_ok["ok"] and j_ok["joined_event_id"] == "EV-TEST1"
+    # max_uses=1 must now reject second use
+    assert not auth.validate_invite_code(inv["invite_code"])["ok"]
+
+
+def test_camera_angle_and_perspective_free_space() -> None:
+    from core.mobile_field import compute_perspective_free_area, estimate_camera_angle
+
+    blank = np.zeros((480, 640, 3), dtype=np.uint8)
+    # Eye-level perspective: distant people small near top, close people tall near bottom
+    eye_boxes = [
+        (100, 180, 122, 230),
+        (220, 185, 245, 242),
+        (360, 210, 410, 330),
+        (480, 220, 560, 430),
+        (40, 230, 130, 460),
+    ]
+    ang_eye = estimate_camera_angle(blank, eye_boxes)
+    assert ang_eye["angle_deg"] < 40.0
+    assert ang_eye["view_type"] in {"Eye-Level", "Elevated"}
+
+    # Overhead: uniform compact square-ish boxes across frame
+    ovh_boxes = [
+        (40, 40, 74, 76),
+        (220, 90, 252, 124),
+        (410, 200, 444, 236),
+        (140, 330, 174, 365),
+        (500, 400, 535, 434),
+    ]
+    ang_ovh = estimate_camera_angle(blank, ovh_boxes)
+    assert ang_ovh["angle_deg"] >= 55.0
+    assert ang_ovh["view_type"] in {"High-Angle", "Overhead"}
+
+    walk_occ, walk_free, raw_occ, raw_free = compute_perspective_free_area(eye_boxes, 640, 480, ang_eye)
+    assert abs((walk_occ + walk_free) - 100.0) <= 0.2
+    assert abs((raw_occ + raw_free) - 100.0) <= 0.2

@@ -34,10 +34,12 @@ from config.settings import (
 )
 from config.venues import get_venue_presets, make_custom_grid_venue
 from core.alerts import build_incident_report_html
+from core.auth import CoordinatorAuthManager
 from core.coordinators import CHANNELS, CoordinatorManager
 from core.database import CrowdDatabase
 from core.emergency_assistant import compute_safety_score
 from core.emergency_detector import EmergencyThresholds
+from core.event_manager import build_venue_from_event, render_coordinator_login_panel, render_event_manager_tab
 from core.mobile_field import MobileCrowdAnalyzer
 from core.mobile_ui import render_mobile_field_tab
 from core.predictive_analytics import PredictiveCrowdAnalytics, train_and_evaluate_crowd_models
@@ -95,21 +97,60 @@ def get_mobile_analyzer() -> MobileCrowdAnalyzer:
 
 
 db = get_db()
+auth_mgr = CoordinatorAuthManager(db=db)
 mobile_analyzer = get_mobile_analyzer()
 presets = get_venue_presets()
 
-# Ultra-light fast-path for mobile phones (?view=citizen or ?view=mobile): skips heavy simulation startup
-_mob_param = str(st.query_params.get("view", "")).lower()
-if _mob_param in {"citizen", "mobile"}:
+# ---------------------------------------------------------------------------
+# Entry Routing: Default = Citizen's Eye (main) + Top-Right Coordinator Login
+# ---------------------------------------------------------------------------
+_view_param = str(st.query_params.get("view", "")).lower()
+_invite_param = str(st.query_params.get("invite", "")).strip().upper()
+current_coord_user = st.session_state.get("coord_auth")
+
+if current_coord_user is None or _view_param in {"citizen", "mobile"}:
+    # Hide sidebar on Citizen's Eye & Login screens for clean full-width UX
     st.markdown(
-        "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;'>"
-        "<div style='font-size:1.15rem;font-weight:800;color:#F8FAFC;'>"
-        "🛡️ Crowd<span style='color:#00E5FF;'>Pulse</span> · Citizen's Eye</div></div>",
+        "<style>[data-testid='stSidebar'],[data-testid='collapsedControl']{display:none!important;}</style>",
         unsafe_allow_html=True,
     )
-    if st.button("🖥️ Full Command Center", key="mob_exit_full"):
-        st.query_params.clear()
-        st.rerun()
+    _hdr_left, _hdr_right = st.columns([3.2, 1.15])
+    with _hdr_left:
+        st.markdown(
+            "<div style='font-size:1.35rem;font-weight:800;color:#F8FAFC;padding-top:4px;'>"
+            "🛡️ Crowd<span style='color:#00E5FF;'>Pulse</span>"
+            "<span style='font-size:0.88rem;font-weight:500;color:#94A3B8;'> · Citizen's Eye</span></div>",
+            unsafe_allow_html=True,
+        )
+    _wants_login = (
+        bool(st.session_state.get("show_login", False))
+        or _view_param == "login"
+        or bool(_invite_param)
+    ) and (_view_param not in {"citizen", "mobile"} or bool(st.session_state.get("show_login", False)))
+
+    with _hdr_right:
+        if current_coord_user is not None:
+            if st.button("🖥️ Coordinator Menu", type="primary", width="stretch", key="top_back_coord"):
+                st.query_params.pop("view", None)
+                st.session_state["show_login"] = False
+                st.rerun()
+        elif _wants_login:
+            if st.button("← Citizen's Eye", width="stretch", key="top_back_citizen"):
+                st.session_state["show_login"] = False
+                st.query_params.clear()
+                st.rerun()
+        else:
+            if st.button("🔐 Coordinator Login", type="primary", width="stretch", key="top_login_btn"):
+                st.session_state["show_login"] = True
+                st.query_params.pop("view", None)
+                st.rerun()
+
+    st.markdown("<hr style='margin:6px 0 12px 0;border-color:#1E293B;'>", unsafe_allow_html=True)
+
+    if _wants_login and current_coord_user is None:
+        render_coordinator_login_panel(db=db, auth=auth_mgr, prefill_invite=_invite_param)
+        st.stop()
+
     render_mobile_field_tab(
         db=db,
         coord_mgr=CoordinatorManager(db=db),
@@ -122,13 +163,14 @@ if _mob_param in {"citizen", "mobile"}:
 
 
 # ---------------------------------------------------------------------------
-# Session state initialization
+# Authenticated Coordinator Menu — Session State Initialization
 # ---------------------------------------------------------------------------
 def _init_state() -> None:
     defaults = {
         "session_id": f"sess_{uuid.uuid4().hex[:8]}",
         "session_started": False,
         "venue_id": "festival_plaza",
+        "active_event_id": "",
         "source_mode": "Live Simulated CCTV",
         "sim_scenario": "festival_surge",
         "sim_obj": None,
@@ -153,6 +195,27 @@ def _init_state() -> None:
 
 _init_state()
 
+# Top-right Coordinator identity & logout bar
+_ch1, _ch2, _ch3 = st.columns([3.0, 1.0, 0.8])
+_active_ev_id_hdr = str(st.session_state.get("active_event_id", ""))
+_active_ev_hdr = db.get_registered_event(_active_ev_id_hdr) if _active_ev_id_hdr else None
+_ev_badge_hdr = f" · Active Event: **{_active_ev_hdr['event_name']}**" if _active_ev_hdr else ""
+_ch1.markdown(
+    f"<div style='font-size:0.84rem;color:#CBD5E1;padding-top:6px;'>"
+    f"👤 <strong>{current_coord_user.get('display_name', 'Coordinator')}</strong> "
+    f"<span style='color:#00E5FF;'>({current_coord_user.get('role', 'COORDINATOR')})</span>"
+    f"{_ev_badge_hdr}</div>",
+    unsafe_allow_html=True,
+)
+if _ch2.button("👁️ Citizen's Eye", width="stretch", key="coord_open_citizen"):
+    st.query_params["view"] = "citizen"
+    st.rerun()
+if _ch3.button("🚪 Logout", width="stretch", key="coord_logout_btn"):
+    st.session_state.pop("coord_auth", None)
+    st.session_state["show_login"] = False
+    st.query_params.clear()
+    st.rerun()
+
 
 # ---------------------------------------------------------------------------
 # Sidebar Configuration Console
@@ -166,20 +229,31 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    venue_options = list(presets.keys()) + ["custom_2x3"]
-    venue_labels = {k: v.name for k, v in presets.items()}
-    venue_labels["custom_2x3"] = "Custom Grid (2×3 Configurable)"
-
-    selected_venue_id = st.selectbox(
-        "Venue Layout",
-        venue_options,
-        format_func=lambda k: venue_labels[k],
-        index=venue_options.index(st.session_state["venue_id"]) if st.session_state["venue_id"] in venue_options else 0,
-    )
-    if selected_venue_id == "custom_2x3":
-        venue = make_custom_grid_venue("Custom Monitoring Arena", rows=2, cols=3, zone_area_m2=24.0)
+    if _active_ev_hdr is not None:
+        st.success(f"🗓️ Active Event: **{_active_ev_hdr['event_name']}**")
+        venue = build_venue_from_event(_active_ev_hdr)
+        selected_venue_id = venue.venue_id
+        if st.button("Switch to Preset Venue", width="stretch", key="sb_clr_event"):
+            st.session_state["active_event_id"] = ""
+            st.session_state["sim_obj"] = None
+            st.session_state["pipeline"] = None
+            st.session_state["last_result"] = None
+            st.rerun()
     else:
-        venue = presets[selected_venue_id]
+        venue_options = list(presets.keys()) + ["custom_2x3"]
+        venue_labels = {k: v.name for k, v in presets.items()}
+        venue_labels["custom_2x3"] = "Custom Grid (2×3 Configurable)"
+
+        selected_venue_id = st.selectbox(
+            "Venue Layout",
+            venue_options,
+            format_func=lambda k: venue_labels[k],
+            index=venue_options.index(st.session_state["venue_id"]) if st.session_state["venue_id"] in venue_options else 0,
+        )
+        if selected_venue_id == "custom_2x3":
+            venue = make_custom_grid_venue("Custom Monitoring Arena", rows=2, cols=3, zone_area_m2=24.0)
+        else:
+            venue = presets[selected_venue_id]
 
     source_mode = st.radio(
         "Video Feed Source",
@@ -433,9 +507,10 @@ render_hero(
 # ---------------------------------------------------------------------------
 # Main Tabs
 # ---------------------------------------------------------------------------
-tab_live, tab_mobile, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
+tab_live, tab_events, tab_mobile, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
         "📡 Live Command Center",
+        "🗓️ Events & Access",
         "👁️ Citizen's Eye",
         "🤖 AI Assistant & Camera Health",
         "📈 Predictive Risks & Alerts",
@@ -2051,4 +2126,11 @@ with tab_mobile:
     )
 
 
-
+# =========================== TAB: EVENTS & ACCESS ===========================
+with tab_events:
+    render_event_manager_tab(
+        db=db,
+        auth=auth_mgr,
+        coord_mgr=pipeline.coordinators or CoordinatorManager(db=db),
+        current_user=current_coord_user,
+    )

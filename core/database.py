@@ -315,14 +315,72 @@ class CrowdDatabase:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS coordinator_accounts (
+                    account_id TEXT PRIMARY KEY,
+                    identifier TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'COORDINATOR',
+                    event_id TEXT DEFAULT '',
+                    ntfy_topic TEXT DEFAULT '',
+                    invite_code_used TEXT DEFAULT '',
+                    active INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    last_login_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS otp_challenges (
+                    challenge_id TEXT PRIMARY KEY,
+                    identifier TEXT NOT NULL,
+                    otp_hash TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    attempts INTEGER DEFAULT 0,
+                    consumed INTEGER DEFAULT 0,
+                    delivery_channel TEXT DEFAULT 'demo',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS event_invites (
+                    invite_code TEXT PRIMARY KEY,
+                    event_id TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'COORDINATOR',
+                    created_by TEXT DEFAULT '',
+                    max_uses INTEGER DEFAULT 10,
+                    uses INTEGER DEFAULT 0,
+                    expires_at TEXT NOT NULL,
+                    active INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
                 DROP INDEX IF EXISTS idx_abandoned_status;
                 DROP TABLE IF EXISTS abandoned_object_alerts;
                 CREATE INDEX IF NOT EXISTS idx_cam_health_status ON camera_health_events(camera_id, resolved, ts_iso DESC);
                 CREATE INDEX IF NOT EXISTS idx_blind_spot_zone_ts ON blind_spot_reports(zone_id, ts_iso DESC);
                 CREATE INDEX IF NOT EXISTS idx_mobile_cams_zone ON mobile_cameras(zone_id, active);
                 CREATE INDEX IF NOT EXISTS idx_reg_events_active ON registered_events(active);
+                CREATE INDEX IF NOT EXISTS idx_otp_identifier ON otp_challenges(identifier, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_invites_event ON event_invites(event_id, active);
                 """
             )
+            # Safe non-destructive migrations for extended event configuration columns
+            existing_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(registered_events)").fetchall()
+            }
+            for col_name, col_def in [
+                ("event_type", "TEXT DEFAULT 'Festival'"),
+                ("location_label", "TEXT DEFAULT ''"),
+                ("num_exits", "INTEGER DEFAULT 2"),
+                ("num_zones", "INTEGER DEFAULT 6"),
+                ("num_coordinators", "INTEGER DEFAULT 4"),
+                ("zones_json", "TEXT DEFAULT '[]'"),
+                ("exits_json", "TEXT DEFAULT '[]'"),
+                ("camera_feeds_json", "TEXT DEFAULT '[]'"),
+                ("ntfy_topic", "TEXT DEFAULT ''"),
+                ("owner_account_id", "TEXT DEFAULT ''"),
+                ("status", "TEXT DEFAULT 'ACTIVE'"),
+            ]:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE registered_events ADD COLUMN {col_name} {col_def}")
 
     def create_session(
         self,
@@ -1715,12 +1773,23 @@ class CrowdDatabase:
 
     def upsert_registered_event(self, rec: dict[str, Any]) -> None:
         ts = rec.get("created_at") or datetime.now(timezone.utc).isoformat()
+        zones_val = rec.get("zones_json", "[]")
+        exits_val = rec.get("exits_json", "[]")
+        cams_val = rec.get("camera_feeds_json", "[]")
+        if not isinstance(zones_val, str):
+            zones_val = json.dumps(zones_val)
+        if not isinstance(exits_val, str):
+            exits_val = json.dumps(exits_val)
+        if not isinstance(cams_val, str):
+            cams_val = json.dumps(cams_val)
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO registered_events
-                (event_id, event_name, venue_id, center_lat, center_lon, radius_m, notes, active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (event_id, event_name, venue_id, center_lat, center_lon, radius_m, notes, active, created_at,
+                 event_type, location_label, num_exits, num_zones, num_coordinators,
+                 zones_json, exits_json, camera_feeds_json, ntfy_topic, owner_account_id, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(event_id) DO UPDATE SET
                     event_name = excluded.event_name,
                     venue_id = excluded.venue_id,
@@ -1728,7 +1797,18 @@ class CrowdDatabase:
                     center_lon = excluded.center_lon,
                     radius_m = excluded.radius_m,
                     notes = excluded.notes,
-                    active = excluded.active
+                    active = excluded.active,
+                    event_type = excluded.event_type,
+                    location_label = excluded.location_label,
+                    num_exits = excluded.num_exits,
+                    num_zones = excluded.num_zones,
+                    num_coordinators = excluded.num_coordinators,
+                    zones_json = excluded.zones_json,
+                    exits_json = excluded.exits_json,
+                    camera_feeds_json = excluded.camera_feeds_json,
+                    ntfy_topic = excluded.ntfy_topic,
+                    owner_account_id = excluded.owner_account_id,
+                    status = excluded.status
                 """,
                 (
                     str(rec["event_id"]),
@@ -1740,8 +1820,48 @@ class CrowdDatabase:
                     str(rec.get("notes", "")).strip(),
                     int(rec.get("active", 1)),
                     ts,
+                    str(rec.get("event_type", "Festival")).strip(),
+                    str(rec.get("location_label", "")).strip(),
+                    max(1, int(rec.get("num_exits", 2))),
+                    max(1, int(rec.get("num_zones", 6))),
+                    max(1, int(rec.get("num_coordinators", 4))),
+                    zones_val,
+                    exits_val,
+                    cams_val,
+                    str(rec.get("ntfy_topic", "")).strip(),
+                    str(rec.get("owner_account_id", "")).strip(),
+                    str(rec.get("status", "ACTIVE")).upper(),
                 ),
             )
+
+    def get_registered_event(self, event_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM registered_events WHERE event_id = ?",
+                (str(event_id),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_registered_event_fields(self, event_id: str, **fields: Any) -> None:
+        allowed = {
+            "event_name", "event_type", "location_label", "center_lat", "center_lon",
+            "radius_m", "notes", "active", "num_exits", "num_zones", "num_coordinators",
+            "zones_json", "exits_json", "camera_feeds_json", "ntfy_topic", "status",
+        }
+        clean: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k.endswith("_json") and not isinstance(v, str):
+                clean[k] = json.dumps(v)
+            else:
+                clean[k] = v
+        if not clean:
+            return
+        cols = ", ".join(f"{k} = ?" for k in clean)
+        params = list(clean.values()) + [str(event_id)]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE registered_events SET {cols} WHERE event_id = ?", params)
 
     def list_registered_events(self, only_active: bool = True) -> pd.DataFrame:
         where = "WHERE active = 1" if only_active else ""
@@ -1767,3 +1887,157 @@ class CrowdDatabase:
                 best = dict(row)
                 best["distance_m"] = round(dist_m, 1)
         return best
+
+    # ------------------------------------------------------------------
+    # Coordinator Accounts, OTP Challenges & Event Invites
+    # ------------------------------------------------------------------
+    def upsert_coordinator_account(self, rec: dict[str, Any]) -> None:
+        ts = rec.get("created_at") or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO coordinator_accounts
+                (account_id, identifier, display_name, role, event_id, ntfy_topic,
+                 invite_code_used, active, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    role = excluded.role,
+                    event_id = excluded.event_id,
+                    ntfy_topic = excluded.ntfy_topic,
+                    invite_code_used = excluded.invite_code_used,
+                    active = excluded.active,
+                    last_login_at = excluded.last_login_at
+                """,
+                (
+                    str(rec["account_id"]),
+                    str(rec["identifier"]),
+                    str(rec["display_name"]),
+                    str(rec.get("role", "COORDINATOR")).upper(),
+                    str(rec.get("event_id", "")),
+                    str(rec.get("ntfy_topic", "")),
+                    str(rec.get("invite_code_used", "")),
+                    int(rec.get("active", 1)),
+                    ts,
+                    rec.get("last_login_at") or ts,
+                ),
+            )
+
+    def get_coordinator_account_by_identifier(self, identifier: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM coordinator_accounts WHERE identifier = ? LIMIT 1",
+                (str(identifier),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_coordinator_accounts(self, event_id: Optional[str] = None) -> pd.DataFrame:
+        sql = "SELECT * FROM coordinator_accounts WHERE active = 1"
+        params: list[Any] = []
+        if event_id:
+            sql += " AND event_id = ?"
+            params.append(str(event_id))
+        sql += " ORDER BY created_at DESC"
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+    def create_otp_challenge(
+        self,
+        challenge_id: str,
+        identifier: str,
+        otp_hash: str,
+        salt: str,
+        expires_at: str,
+        delivery_channel: str = "demo",
+    ) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            # Invalidate earlier unused challenges for this identifier
+            conn.execute(
+                "UPDATE otp_challenges SET consumed = 1 WHERE identifier = ? AND consumed = 0",
+                (str(identifier),),
+            )
+            conn.execute(
+                """
+                INSERT INTO otp_challenges
+                (challenge_id, identifier, otp_hash, salt, expires_at, attempts, consumed, delivery_channel, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+                """,
+                (challenge_id, identifier, otp_hash, salt, expires_at, delivery_channel, ts),
+            )
+
+    def get_latest_otp_challenge(self, identifier: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM otp_challenges WHERE identifier = ? ORDER BY created_at DESC LIMIT 1",
+                (str(identifier),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def increment_otp_attempts(self, challenge_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE otp_challenges SET attempts = attempts + 1 WHERE challenge_id = ?",
+                (str(challenge_id),),
+            )
+
+    def mark_otp_consumed(self, challenge_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE otp_challenges SET consumed = 1 WHERE challenge_id = ?",
+                (str(challenge_id),),
+            )
+
+    def create_event_invite(self, rec: dict[str, Any]) -> None:
+        ts = rec.get("created_at") or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO event_invites
+                (invite_code, event_id, role, created_by, max_uses, uses, expires_at, active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(rec["invite_code"]).upper(),
+                    str(rec["event_id"]),
+                    str(rec.get("role", "COORDINATOR")).upper(),
+                    str(rec.get("created_by", "")),
+                    int(rec.get("max_uses", 10)),
+                    int(rec.get("uses", 0)),
+                    str(rec["expires_at"]),
+                    int(rec.get("active", 1)),
+                    ts,
+                ),
+            )
+
+    def get_event_invite(self, invite_code: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM event_invites WHERE invite_code = ? LIMIT 1",
+                (str(invite_code).strip().upper(),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_event_invites(self, event_id: Optional[str] = None) -> pd.DataFrame:
+        sql = "SELECT * FROM event_invites WHERE 1=1"
+        params: list[Any] = []
+        if event_id:
+            sql += " AND event_id = ?"
+            params.append(str(event_id))
+        sql += " ORDER BY created_at DESC"
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+    def increment_invite_usage(self, invite_code: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE event_invites SET uses = uses + 1 WHERE invite_code = ?",
+                (str(invite_code).strip().upper(),),
+            )
+
+    def revoke_event_invite(self, invite_code: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE event_invites SET active = 0 WHERE invite_code = ?",
+                (str(invite_code).strip().upper(),),
+            )
