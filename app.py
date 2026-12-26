@@ -98,10 +98,14 @@ def get_face_engine(_db: CrowdDatabase) -> FaceRecognitionEngine:
     return FaceRecognitionEngine(db=_db)
 
 
+import gc
+
+
 @st.cache_resource
 def get_identity_manager(_db: CrowdDatabase) -> IdentityManager:
     mgr = IdentityManager(db=_db, auto_download_models=True)
     mgr.seed_fictional_identities_if_empty()
+    gc.collect()
     return mgr
 
 
@@ -111,10 +115,31 @@ def get_mobile_analyzer() -> MobileCrowdAnalyzer:
 
 
 db = get_db()
-face_engine = get_face_engine(db)
-id_mgr = get_identity_manager(db)
 mobile_analyzer = get_mobile_analyzer()
 presets = get_venue_presets()
+
+# Ultra-light fast-path for mobile phones (?view=mobile): skips heavy SFace DNN + simulation startup
+_mob_param = str(st.query_params.get("view", "")).lower()
+if _mob_param == "mobile":
+    st.markdown(
+        "<div style='font-size:1.15rem;font-weight:800;color:#F8FAFC;margin-bottom:6px;'>"
+        "🛡️ Crowd<span style='color:#00E5FF;'>Pulse</span> Mobile Field</div>",
+        unsafe_allow_html=True,
+    )
+    if st.button("🖥️ Switch to Full Command Center", key="mob_exit_full"):
+        st.query_params.clear()
+        st.rerun()
+    render_mobile_field_tab(
+        db=db,
+        coord_mgr=CoordinatorManager(db=db),
+        venue=presets.get("festival_plaza", next(iter(presets.values()))),
+        analyzer=mobile_analyzer,
+        session_id="mobile_field",
+    )
+    st.stop()
+
+face_engine = get_face_engine(db)
+id_mgr = get_identity_manager(db)
 
 
 # ---------------------------------------------------------------------------
@@ -412,22 +437,6 @@ render_hero(
     last_res.summary["risk_color"],
     last_res.backend_used,
 )
-
-
-# Direct mobile-first mode when opened via https://crowdpulse-ai.cloud.run/?view=mobile
-_mob_param = str(st.query_params.get("view", "")).lower()
-if _mob_param == "mobile":
-    if st.button("🖥️ Switch to Full Command Center", key="mob_exit_full"):
-        st.query_params.clear()
-        st.rerun()
-    render_mobile_field_tab(
-        db=db,
-        coord_mgr=pipeline.coordinators or CoordinatorManager(db=db),
-        venue=venue,
-        analyzer=mobile_analyzer,
-        session_id=st.session_state["session_id"],
-    )
-    st.stop()
 
 
 # ---------------------------------------------------------------------------
