@@ -31,6 +31,7 @@ from core.database import CrowdDatabase
 from core.emergency_assistant import compute_safety_score
 
 YOLO_ONNX_PATH = MODELS_DIR / "yolov8n.onnx"
+DRIVE_ONNX_PATH = MODELS_DIR / "crowdpulse_drive_yolov8n.onnx"
 STFT_ONNX_PATH = MODELS_DIR / "crowdpulse_shanghaitech_yolov8n.onnx"
 
 # COCO class IDs for non-human screens/electronics (offset +4 in YOLOv8 output tensor)
@@ -176,11 +177,27 @@ def compute_full_frame_area_metrics(
     mh, mw = max(1, h // 2), max(1, w // 2)
     mask = np.zeros((mh, mw), dtype=np.uint8)
     sx, sy = mw / float(w), mh / float(h)
+
+    # Tiny compact boxes (med_bh < 0.065 and aspect < 1.35) represent HEADS in overhead/aerial views;
+    # expand each to its approximate standing shoulder/torso footprint so jammed concerts don't read 90% free!
+    expand_pad = 0.0
+    if len(boxes) >= 12:
+        bhs = np.array([(b[3] - b[1]) / float(h) for b in boxes], dtype=np.float32)
+        asps = np.array([(b[3] - b[1]) / max(1.0, float(b[2] - b[0])) for b in boxes], dtype=np.float32)
+        if float(np.median(bhs)) < 0.065 and float(np.median(asps)) < 1.38:
+            expand_pad = 0.95  # ~2.9x head width/height total standing footprint union
+
     for x1, y1, x2, y2 in boxes:
-        mx1 = int(np.clip(round(x1 * sx), 0, mw - 1))
-        my1 = int(np.clip(round(y1 * sy), 0, mh - 1))
-        mx2 = int(np.clip(round(x2 * sx), 0, mw))
-        my2 = int(np.clip(round(y2 * sy), 0, mh))
+        bw, bh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
+        if expand_pad > 0.0 and (bh / float(h)) < 0.095:
+            ex_x, ex_y = bw * expand_pad, bh * expand_pad
+            ax1, ay1, ax2, ay2 = x1 - ex_x, y1 - ex_y, x2 + ex_x, y2 + ex_y
+        else:
+            ax1, ay1, ax2, ay2 = x1, y1, x2, y2
+        mx1 = int(np.clip(round(ax1 * sx), 0, mw - 1))
+        my1 = int(np.clip(round(ay1 * sy), 0, mh - 1))
+        mx2 = int(np.clip(round(ax2 * sx), 0, mw))
+        my2 = int(np.clip(round(ay2 * sy), 0, mh))
         if mx2 > mx1 and my2 > my1:
             mask[my1:my2, mx1:mx2] = 1
     occupied_frac = float(np.mean(mask))
@@ -594,9 +611,10 @@ class MobileCrowdAnalyzer:
                 self._coco_net = cv2.dnn.readNetFromONNX(str(self._yolo_onnx_path))
             except Exception:
                 self._coco_net = None
-        if self._stft_onnx_path.exists():
+        head_cand = self._stft_onnx_path if self._stft_onnx_path.exists() else DRIVE_ONNX_PATH
+        if head_cand.exists():
             try:
-                self._stft_net = cv2.dnn.readNetFromONNX(str(self._stft_onnx_path))
+                self._stft_net = cv2.dnn.readNetFromONNX(str(head_cand))
             except Exception:
                 self._stft_net = None
         return self._coco_net, self._stft_net
@@ -748,10 +766,20 @@ class MobileCrowdAnalyzer:
                 tiled_used = True
 
         # Suppress any stray person box fully inside a detected screen/monitor
+        # OR giant dark wall/barrel border false positives when multiple humans are present
+        frame_area = max(1.0, float(w * h))
         filtered_persons: list[tuple[tuple[int, int, int, int], float]] = []
+        raw_person_n = len(_nms_merge(scored_persons, iou_th=0.44))
         for (px1, py1, px2, py2), sc in scored_persons:
+            bw, bh = max(1, px2 - px1), max(1, py2 - py1)
+            box_area = float(bw * bh)
+            # Giant edge-touching silhouette outlier in a multi-person crowd scene (e.g., wall/barrel/fixture)
+            if raw_person_n >= 4 and (box_area / frame_area) >= 0.22:
+                continue
+            if raw_person_n >= 3 and bw >= int(w * 0.28) and bh >= int(h * 0.62) and (px1 <= 4 or px2 >= w - 5):
+                continue
             pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
-            in_sys = any(sx1 <= pcx <= sx2 and sy1 <= pcy <= sy2 and (px2 - px1) * (py2 - py1) <= 0.85 * max(1, (sx2 - sx1) * (sy2 - sy1)) for sx1, sy1, sx2, sy2 in system_boxes)
+            in_sys = any(sx1 <= pcx <= sx2 and sy1 <= pcy <= sy2 and box_area <= 0.85 * max(1, (sx2 - sx1) * (sy2 - sy1)) for sx1, sy1, sx2, sy2 in system_boxes)
             if not in_sys:
                 filtered_persons.append(((px1, py1, px2, py2), sc))
         person_boxes = _nms_merge(filtered_persons, iou_th=0.44)
@@ -759,7 +787,7 @@ class MobileCrowdAnalyzer:
         # Refine camera angle from merged detections
         angle_info = estimate_camera_angle(frame_bgr, person_boxes)
 
-        # Angle-aware head rescue: trigger for overhead/high-angle shots with < 18 COCO people
+        # Angle-aware head rescue: trigger for overhead/high-angle shots with < 35 COCO people
         # OR any non-blank frame where COCO finds <= 3 people (or opt-in dense_head_assist)
         mean_luma = float(np.mean(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)))
         auto_rescue = (
@@ -767,7 +795,7 @@ class MobileCrowdAnalyzer:
             and stft_net is not None
             and (
                 len(person_boxes) <= 3
-                or (angle_info["view_type"] in {"High-Angle", "Overhead"} and len(person_boxes) < 18)
+                or (angle_info["view_type"] in {"High-Angle", "Overhead"} and len(person_boxes) < 35)
             )
         )
         use_heads = (dense_head_assist or auto_rescue) and (stft_net is not None)
@@ -775,13 +803,25 @@ class MobileCrowdAnalyzer:
         head_rescue_used = False
 
         if use_heads:
-            eff_hconf = 0.36 if auto_rescue and not dense_head_assist else head_conf
+            eff_hconf = 0.30 if (auto_rescue and angle_info["view_type"] == "Overhead") else (0.36 if auto_rescue and not dense_head_assist else head_conf)
             stft_net.setInput(blob)
             h_preds = stft_net.forward()[0].T  # (8400, 5)
-            raw_heads = _nms_merge(
-                self._decode_scored(h_preds, h_preds[:, 4], eff_hconf, scale, px, py, w, h, min_w=7, min_h=7),
-                iou_th=0.45,
-            )
+            scored_heads = self._decode_scored(h_preds, h_preds[:, 4], eff_hconf, scale, px, py, w, h, min_w=7, min_h=7)
+
+            # 2x2 overlapping tiled head rescue for dense aerial/parade/concert crowds where full-frame misses tiny heads
+            if angle_info["view_type"] in {"High-Angle", "Overhead"} and max(h, w) >= 640 and (len(scored_heads) >= 8 or len(person_boxes) <= 3):
+                htw, hth = int(w * 0.56), int(h * 0.56)
+                for oy in (0, max(0, h - hth)):
+                    for ox in (0, max(0, w - htw)):
+                        htile = frame_bgr[oy : oy + hth, ox : ox + htw]
+                        hb, hs, hpx, hpy, hw, hh = self._letterbox(htile, imgsz=640)
+                        stft_net.setInput(hb)
+                        hp = stft_net.forward()[0].T
+                        scored_heads.extend(
+                            self._decode_scored(hp, hp[:, 4], max(0.28, eff_hconf), hs, hpx, hpy, hw, hh, min_w=6, min_h=6, ox=ox, oy=oy)
+                        )
+
+            raw_heads = _nms_merge(scored_heads, iou_th=0.42)
             for hx1, hy1, hx2, hy2 in raw_heads:
                 hcx, hcy = (hx1 + hx2) * 0.5, (hy1 + hy2) * 0.5
                 if any(sx1 <= hcx <= sx2 and sy1 <= hcy <= sy2 for sx1, sy1, sx2, sy2 in system_boxes):
@@ -789,7 +829,7 @@ class MobileCrowdAnalyzer:
                 if any(px1 <= hcx <= px2 and py1 <= hcy <= py2 for px1, py1, px2, py2 in person_boxes):
                     continue
                 bw, bh = hx2 - hx1, hy2 - hy1
-                if bw > w * 0.35 or bh > h * 0.35:
+                if bw > w * 0.30 or bh > h * 0.30:
                     continue
                 extra_heads.append((hx1, hy1, hx2, hy2))
             if extra_heads and auto_rescue:

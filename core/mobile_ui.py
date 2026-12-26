@@ -353,6 +353,13 @@ def render_mobile_field_tab(
             else:
                 st.caption("📍 Tap **Detect My Location (GPS)** for auto zone & exit guidance — or skip to check crowd risk right away.")
 
+        # Home page live crowd feed (real Google Drive footage with AI boxes, angle & free-space heatmap)
+        _drive_live_mp4 = SAMPLES_DIR / "drive_live_feed.mp4"
+        if standalone_citizen and _drive_live_mp4.exists():
+            with st.expander("📡 Live Crowd Feed (Google Drive CCTV Reel — AI Active)", expanded=True):
+                st.video(str(_drive_live_mp4), format="video/mp4", autoplay=True, muted=True, loop=True)
+                st.caption("Real crowd footage from your Google Drive dataset (*Street Parade · Concert · Auditorium · Indoor Market*) with live human detection, camera-angle estimation, free-space heatmap & Stampede Risk %.")
+
         # Clean capture interface
         cap_mode = st.radio(
             "Camera / Upload",
@@ -375,15 +382,26 @@ def render_mobile_field_tab(
         elif cap_mode == "🎥 Upload Video":
             up_video = st.file_uploader("Choose a short crowd video", type=["mp4", "mov", "avi", "mkv", "webm"], key="ce_up_video")
         else:
-            sv = SAMPLES_DIR / "real_concourse_cctv.mp4"
-            if sv.exists():
-                cap = cv2.VideoCapture(str(sv))
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 25)
-                ok, sf = cap.read()
-                cap.release()
-                if ok:
-                    sample_bgr = sf
-                    st.caption("Sample real concourse crowd frame loaded.")
+            _drive_img = Path("data/outputs/drive_sample_frame.jpg")
+            _concourse_mp4 = SAMPLES_DIR / "real_concourse_cctv.mp4"
+            _sample_opts = []
+            if _drive_img.exists():
+                _sample_opts.append("Drive Feed — Street Parade")
+            if _concourse_mp4.exists():
+                _sample_opts.append("Concourse CCTV")
+            if _sample_opts:
+                _pick_s = st.radio("Sample Frame", _sample_opts, horizontal=True, label_visibility="collapsed", key="ce_sample_pick")
+                if _pick_s == "Drive Feed — Street Parade":
+                    sample_bgr = cv2.imread(str(_drive_img))
+                    st.caption("Loaded real Street Parade frame from your Google Drive live feed.")
+                else:
+                    cap = cv2.VideoCapture(str(_concourse_mp4))
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 25)
+                    ok, sf = cap.read()
+                    cap.release()
+                    if ok:
+                        sample_bgr = sf
+                        st.caption("Sample real concourse crowd frame loaded.")
 
         # Clean accuracy option (Zoom removed — full-frame analysis with automatic blur enhancement is far more accurate!)
         dense_heads = st.checkbox(

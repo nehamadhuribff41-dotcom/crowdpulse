@@ -25,6 +25,7 @@ data/uploads/
 data/real_cctv/
 data/kaggle/
 data/external/
+data/drive_videos/
 runs/
 tests/
 scripts/make_demo_video.py
@@ -35,6 +36,7 @@ scripts/make_updated_demo.py
 # NOTE: Compact ONNX models in data/models/*.onnx ARE intentionally uploaded for cv2.dnn real human detection!
 *.pt
 data/models/crowdpulse_kaggle_yolov8n.pt
+data/models/crowdpulse_drive_yolov8n.onnx
 data/models/shanghaitech_count_calibrator.joblib
 
 # Unused vendored packages left over after removing identity encryption (saves ~20 MB to stay well under 250 MiB API limit)
