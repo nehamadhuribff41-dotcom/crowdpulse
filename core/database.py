@@ -321,10 +321,23 @@ class CrowdDatabase:
                     ts_iso TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS registered_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_name TEXT NOT NULL,
+                    venue_id TEXT NOT NULL DEFAULT 'festival_plaza',
+                    center_lat REAL NOT NULL,
+                    center_lon REAL NOT NULL,
+                    radius_m REAL NOT NULL DEFAULT 300.0,
+                    notes TEXT DEFAULT '',
+                    active INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_abandoned_status ON abandoned_object_alerts(status, detected_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_cam_health_status ON camera_health_events(camera_id, resolved, ts_iso DESC);
                 CREATE INDEX IF NOT EXISTS idx_blind_spot_zone_ts ON blind_spot_reports(zone_id, ts_iso DESC);
                 CREATE INDEX IF NOT EXISTS idx_mobile_cams_zone ON mobile_cameras(zone_id, active);
+                CREATE INDEX IF NOT EXISTS idx_reg_events_active ON registered_events(active);
                 """
             )
 
@@ -1745,4 +1758,71 @@ class CrowdDatabase:
         with self._connect() as conn:
             conn.execute("DELETE FROM blind_spot_reports WHERE report_id = ?", (int(report_id),))
 
+    # ------------------------------------------------------------------
+    # Registered Event GPS Geofences (for Citizen's Eye auto zone lookup)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        import math
 
+        r = 6_371_000.0
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        dp = math.radians(lat2 - lat1)
+        dl = math.radians(lon2 - lon1)
+        a = math.sin(dp * 0.5) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl * 0.5) ** 2
+        return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+    def upsert_registered_event(self, rec: dict[str, Any]) -> None:
+        ts = rec.get("created_at") or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO registered_events
+                (event_id, event_name, venue_id, center_lat, center_lon, radius_m, notes, active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    event_name = excluded.event_name,
+                    venue_id = excluded.venue_id,
+                    center_lat = excluded.center_lat,
+                    center_lon = excluded.center_lon,
+                    radius_m = excluded.radius_m,
+                    notes = excluded.notes,
+                    active = excluded.active
+                """,
+                (
+                    str(rec["event_id"]),
+                    str(rec["event_name"]).strip(),
+                    str(rec.get("venue_id", "festival_plaza")),
+                    float(rec["center_lat"]),
+                    float(rec["center_lon"]),
+                    max(25.0, float(rec.get("radius_m", 300.0))),
+                    str(rec.get("notes", "")).strip(),
+                    int(rec.get("active", 1)),
+                    ts,
+                ),
+            )
+
+    def list_registered_events(self, only_active: bool = True) -> pd.DataFrame:
+        where = "WHERE active = 1" if only_active else ""
+        with self._connect() as conn:
+            return pd.read_sql_query(f"SELECT * FROM registered_events {where} ORDER BY created_at DESC", conn)
+
+    def delete_registered_event(self, event_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM registered_events WHERE event_id = ?", (str(event_id),))
+
+    def match_event_by_gps(self, lat: float, lon: float) -> Optional[dict[str, Any]]:
+        """Return nearest registered active event whose geofence radius contains (lat, lon), else None."""
+        df = self.list_registered_events(only_active=True)
+        if df.empty:
+            return None
+        best: Optional[dict[str, Any]] = None
+        best_dist = float("inf")
+        for _, row in df.iterrows():
+            dist_m = self.haversine_meters(lat, lon, float(row["center_lat"]), float(row["center_lon"]))
+            rad_m = float(row["radius_m"])
+            if dist_m <= rad_m and dist_m < best_dist:
+                best_dist = dist_m
+                best = dict(row)
+                best["distance_m"] = round(dist_m, 1)
+        return best

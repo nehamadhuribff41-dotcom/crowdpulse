@@ -32,6 +32,7 @@ scripts/make_live_cctv_demo.py
 scripts/make_updated_demo.py
 
 # Heavy PyTorch/YOLO weights excluded for Starter Tier --no-build
+# NOTE: Compact ONNX models in data/models/*.onnx ARE intentionally uploaded for cv2.dnn real human detection!
 *.pt
 data/models/crowdpulse_kaggle_yolov8n.pt
 

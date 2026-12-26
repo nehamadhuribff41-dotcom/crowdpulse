@@ -765,3 +765,65 @@ def test_calibrated_risk_levels_and_all_zones_active() -> None:
         max_share = max(zone_totals.values()) / max(1, sum(zone_totals.values()))
         assert min_share > 0.08, f"{scen}: under-utilized zone detected: {zone_totals}"
         assert max_share < 0.30, f"{scen}: single-zone monopoly detected: {zone_totals}"
+
+
+def test_citizens_eye_gps_stampede_zoom_and_onnx(tmp_path: Path) -> None:
+    import cv2
+    from core.mobile_field import (
+        MobileCrowdAnalyzer,
+        apply_digital_zoom,
+        compute_safer_exits_for_zone,
+        estimate_zone_from_gps,
+    )
+
+    # 1. Digital zoom crop preserves proportional area
+    dummy = np.zeros((400, 600, 3), dtype=np.uint8)
+    z2 = apply_digital_zoom(dummy, zoom=2.0, pan_x=0.5, pan_y=0.5)
+    assert z2.shape[:2] == (200, 300)
+
+    # 2. GPS Event Geofence registration, match vs unregistered fallback
+    db = CrowdDatabase(db_path=tmp_path / "ce.db")
+    db.upsert_registered_event(
+        {
+            "event_id": "EVT-HYD-1",
+            "event_name": "Hyderabad Tech Fest",
+            "venue_id": "festival_plaza",
+            "center_lat": 17.3850,
+            "center_lon": 78.4867,
+            "radius_m": 250.0,
+        }
+    )
+    # Inside geofence -> matches event & resolves a real zone + safer exits
+    ev_in = db.match_event_by_gps(17.3855, 78.4869)
+    assert ev_in is not None and ev_in["event_id"] == "EVT-HYD-1"
+    venue = get_venue_presets()["festival_plaza"]
+    zone = estimate_zone_from_gps(ev_in, venue, 17.3855, 78.4869)
+    assert zone.zone_id in {z.zone_id for z in venue.zones}
+    exits = compute_safer_exits_for_zone(venue, zone.zone_id, top_k=3)
+    assert len(exits) >= 1 and all("direction" in ex and "exit_name" in ex for ex in exits)
+
+    # Outside geofence -> None (unregistered location: no fake zone/exit!)
+    assert db.match_event_by_gps(17.4500, 78.5500) is None
+    db.delete_registered_event("EVT-HYD-1")
+    assert db.list_registered_events().empty
+
+    # 3. Neural ONNX hybrid detector runs on real concourse frame with calibrated stampede %
+    from config.settings import SAMPLES_DIR
+
+    sample_vid = SAMPLES_DIR / "real_concourse_cctv.mp4"
+    cap = cv2.VideoCapture(str(sample_vid))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 25)
+    ok, frame = cap.read()
+    cap.release()
+    assert ok and frame is not None
+    analyzer = MobileCrowdAnalyzer()
+    res = analyzer.analyze_image(frame, est_area_m2=25.0, area_label="Citizen's Eye", zoom=1.0, dense_head_assist=True)
+    assert "onnx" in res.detector_backend or "yolo" in res.detector_backend
+    assert res.peak_count >= 15
+    assert 0.0 <= res.stampede_risk_pct <= 100.0
+    assert res.plain_risk_label in {"Safe", "Moderate", "High Risk", "Danger"}
+    assert len(res.plain_advice) > 10
+    # Zoomed re-analysis runs cleanly and records zoom_level
+    res_z = analyzer.analyze_image(frame, est_area_m2=25.0, area_label="Citizen's Eye", zoom=2.0, pan_x=0.5, pan_y=0.4)
+    assert res_z.zoom_level == 2.0 and res_z.peak_count >= 1
+

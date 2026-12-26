@@ -99,15 +99,16 @@ db = get_db()
 mobile_analyzer = get_mobile_analyzer()
 presets = get_venue_presets()
 
-# Ultra-light fast-path for mobile phones (?view=mobile): skips heavy simulation startup
+# Ultra-light fast-path for mobile phones (?view=citizen or ?view=mobile): skips heavy simulation startup
 _mob_param = str(st.query_params.get("view", "")).lower()
-if _mob_param == "mobile":
+if _mob_param in {"citizen", "mobile"}:
     st.markdown(
-        "<div style='font-size:1.15rem;font-weight:800;color:#F8FAFC;margin-bottom:6px;'>"
-        "🛡️ Crowd<span style='color:#00E5FF;'>Pulse</span> Mobile Field</div>",
+        "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;'>"
+        "<div style='font-size:1.15rem;font-weight:800;color:#F8FAFC;'>"
+        "🛡️ Crowd<span style='color:#00E5FF;'>Pulse</span> · Citizen's Eye</div></div>",
         unsafe_allow_html=True,
     )
-    if st.button("🖥️ Switch to Full Command Center", key="mob_exit_full"):
+    if st.button("🖥️ Full Command Center", key="mob_exit_full"):
         st.query_params.clear()
         st.rerun()
     render_mobile_field_tab(
@@ -115,7 +116,8 @@ if _mob_param == "mobile":
         coord_mgr=CoordinatorManager(db=db),
         venue=presets.get("festival_plaza", next(iter(presets.values()))),
         analyzer=mobile_analyzer,
-        session_id="mobile_field",
+        session_id="citizen_eye",
+        standalone_citizen=True,
     )
     st.stop()
 
@@ -424,7 +426,7 @@ render_hero(
 tab_live, tab_mobile, tab_counter, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
         "📡 Live Command Center",
-        "📸 Mobile Field Camera",
+        "👁️ Citizen's Eye",
         "👥 Automatic People Counter",
         "🤖 Safety, Objects & AI Assistant",
         "📈 Predictive Risks & Alerts",
@@ -2174,7 +2176,7 @@ with tab_safety:
     )
 
 
-# =========================== TAB 10: MOBILE FIELD CAMERA ===========================
+# =========================== TAB 2: CITIZEN'S EYE ===========================
 with tab_mobile:
     render_mobile_field_tab(
         db=db,
@@ -2182,6 +2184,9 @@ with tab_mobile:
         venue=venue,
         analyzer=mobile_analyzer,
         session_id=st.session_state["session_id"],
+        live_zone_reports=last_res.zone_reports,
+        closed_zones=st.session_state["closed_zones"],
+        standalone_citizen=False,
     )
 
 
