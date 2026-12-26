@@ -13,9 +13,8 @@ OUTPUTS_DIR = DATA_DIR / "outputs"
 MODELS_DIR = DATA_DIR / "models"
 KAGGLE_DIR = DATA_DIR / "kaggle"
 REPORTS_DIR = BASE_DIR / "reports"
-DATASETS_DIR = DATA_DIR / "datasets"
 
-for _d in (DATA_DIR, SAMPLES_DIR, UPLOADS_DIR, OUTPUTS_DIR, MODELS_DIR, KAGGLE_DIR, REPORTS_DIR, DATASETS_DIR):
+for _d in (DATA_DIR, SAMPLES_DIR, UPLOADS_DIR, OUTPUTS_DIR, MODELS_DIR, KAGGLE_DIR, REPORTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 CUSTOM_YOLO_MODEL_PATH = MODELS_DIR / "crowdpulse_kaggle_yolov8n.pt"
@@ -23,7 +22,6 @@ SHANGHAITECH_YOLO_MODEL_PATH = MODELS_DIR / "crowdpulse_shanghaitech_yolov8n.pt"
 MALL_CALIBRATOR_PATH = MODELS_DIR / "mall_count_calibrator.joblib"
 TRAINING_REPORT_PATH = REPORTS_DIR / "kaggle_training_report.json"
 EXTERNAL_REPORT_PATH = REPORTS_DIR / "external_datasets_report.json"
-VENUE_SCENARIOS_CSV = DATASETS_DIR / "venue_benchmark_scenarios.csv"
 DB_PATH = Path(os.getenv("CROWDPULSE_DB_PATH", str(DATA_DIR / "crowdpulse.db")))
 YOLO_MODEL_NAME = os.getenv("CROWDPULSE_YOLO_MODEL", "yolov8n.pt")
 ALERT_WEBHOOK_URL = os.getenv("CROWDPULSE_ALERT_WEBHOOK_URL", "")

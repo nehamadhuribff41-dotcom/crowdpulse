@@ -55,8 +55,11 @@ python scripts/train_kaggle_models.py --yolo-epochs 8 --yolo-imgsz 416 --mall-st
 | :--- | :--- | :--- | :--- |
 | **YOLOv8n Crowd Head Detector** (`data/models/crowdpulse_kaggle_yolov8n.pt`) | `masum1834e/public-transport-crowd-counting` (285 imgs, 8,310 boxes) | Leak-free grouped 228/57 (48 val groups) | `mAP@50`: `0.001 → 0.549` · Count MAE: `16.98 → 5.02` (−70.4%) |
 | **Ridge Crowd-Count Calibrator** (`data/models/mall_count_calibrator.joblib`) | `chaozhuang/mall-dataset` (2,000 CCTV frames, 62,315 pedestrians) | Strict chronological (1–1400 / 1401–1700 / 1701–2000) | Test MAE: `14.04 → 2.35` (−83.3%) · `R²`: `−8.234 → 0.635` · MAPE: `7.28%` |
+| **YOLOv8n ShanghaiTech FT** (`data/models/crowdpulse_shanghaitech_yolov8n.pt`) | ShanghaiTech Part B (240 train / 80 val street CCTV) | 80 held-out eval images | Test MAE: `121.45 → 32.84` (`R²`: `−1.27 → 0.65`) · 16-img re-check: `29.81` vs `124.75` COCO |
+| **RF Count Calibrator** (`data/models/shanghaitech_count_calibrator.joblib`) | ShanghaiTech Part A+B (360 train / 180 test) | Part B held-out CCTV | Part B MAE: `31.24` · `R²`: `0.691` |
+| **Forecast Engine (`GradientBoostingRegressor`)** | App telemetry / seasonal backfill (479 samples) | Time-series holdout | MAE: `10.46` · RMSE: `12.99` · `R²`: `0.923` (`RandomForest`: `10.97` / `0.916`) |
 
-Full machine-readable metrics live in [`reports/kaggle_training_report.json`](reports/kaggle_training_report.json) and render automatically in the **Historical Analytics** tab (and the fine-tuned YOLO weights appear in the sidebar **YOLO Model Weights** dropdown once trained).
+Full machine-readable metrics live in [`reports/kaggle_training_report.json`](reports/kaggle_training_report.json) and [`reports/external_datasets_report.json`](reports/external_datasets_report.json) and render automatically in the **Historical Analytics** tab (raw downloaded datasets, zip archives, and duplicate clips are excluded after training).
 
 ## Tests
 

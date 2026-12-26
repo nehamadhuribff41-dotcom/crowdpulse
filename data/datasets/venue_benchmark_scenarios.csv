@@ -1,7 +1,0 @@
-venue_id,venue_name,event_type,area_m2,safe_capacity,warning_density_ppm2,critical_density_ppm2,peak_hour_utc,avg_dwell_min,recommended_diversion_pct,primary_risk_factor,evac_target_sec
-festival_plaza,Festival Plaza Main Stage,Concert / Festival,600,1200,2.2,3.8,20:00,95,45,Stage-front surge & compression,180
-railway_hub,Central Railway Footbridge,Transit Hub,420,840,2.0,3.5,18:00,12,50,Counter-flow clash at stairs,120
-stadium_bowl,Championship Stadium Concourse,Sports Event,950,1900,2.1,3.6,21:00,40,40,Post-match exit bottleneck,210
-temple_corridor,Heritage Festival Corridor,Religious Gathering,380,680,1.9,3.2,07:00,28,55,Narrow chute stagnation,150
-metro_interchange,Metro Line Interchange,Transit Hub,510,1020,2.0,3.5,09:00,8,45,Platform door surge,110
-civic_arena,Public Civic Exhibition Hall,Public Celebration,720,1440,2.0,3.4,17:00,65,35,Main gate queue spillover,165
