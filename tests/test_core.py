@@ -869,3 +869,74 @@ def test_external_datasets_report_accuracy() -> None:
     assert len(rep["sources_status"]) == 7
 
 
+def test_mobile_field_camera_and_blind_spot_reports(tmp_path: Path) -> None:
+    import cv2
+    from config.settings import SAMPLES_DIR
+    from core.coordinators import CoordinatorManager
+    from core.mobile_field import MobileCrowdAnalyzer, submit_blind_spot_report
+
+    db = CrowdDatabase(db_path=tmp_path / "mobile.db")
+    db.seed_coordinators_if_empty()
+    cmgr = CoordinatorManager(db=db)
+
+    # Register a mobile blind-spot camera
+    db.upsert_mobile_camera(
+        {
+            "cam_id": "MOB-Z2-001",
+            "label": "West Alley Behind Stage",
+            "zone_id": "Z2",
+            "area_description": "Blind spot outside fixed CCTV",
+            "reporter_name": "Citizen Tester",
+            "reporter_role": "CITIZEN",
+            "est_area_m2": 20.0,
+        }
+    )
+    cams = db.list_mobile_cameras(only_active=True)
+    assert len(cams) == 1 and cams.iloc[0]["cam_id"] == "MOB-Z2-001"
+
+    analyzer = MobileCrowdAnalyzer()
+    sample_vid = SAMPLES_DIR / "real_concourse_cctv.mp4"
+    cap = cv2.VideoCapture(str(sample_vid))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 25)
+    ok, frame = cap.read()
+    cap.release()
+    assert ok and frame is not None
+
+    img_res = analyzer.analyze_image(frame, est_area_m2=20.0, area_label="West Alley Behind Stage", risk_flag="BLOCKED_EXIT")
+    assert img_res.people_count > 0
+    assert img_res.annotated_bgr.shape[:2] == img_res.original_bgr.shape[:2]
+    assert img_res.risk_score >= 75.0  # BLOCKED_EXIT raises risk floor
+    assert 0.0 <= img_res.safety_score <= 100.0
+
+    # Video clip sampling analysis
+    vid_res = analyzer.analyze_video_file(sample_vid, est_area_m2=25.0, area_label="Concourse Mobile", max_samples=4)
+    assert vid_res.frames_analyzed >= 2
+    assert vid_res.peak_count >= vid_res.avg_count
+
+    # Submit report -> must persist AND auto-dispatch coordinator alert for Z2
+    sub = submit_blind_spot_report(
+        db=db,
+        coord_mgr=cmgr,
+        analysis=img_res,
+        cam_id="MOB-Z2-001",
+        zone_id="Z2",
+        zone_name="Stage Front",
+        area_label="West Alley Behind Stage",
+        reporter_name="Citizen Tester",
+        reporter_role="CITIZEN",
+        media_type="CAMERA_SNAPSHOT",
+        risk_flag="BLOCKED_EXIT",
+        note="Exit blocked by crowd spillover",
+        save_thumb=False,
+    )
+    assert sub["report_id"] >= 1
+    assert sub["alert_triggered"] is True
+    assert sub["dispatches_sent"] >= 1
+    reps = db.list_blind_spot_reports(zone_id="Z2")
+    assert len(reps) == 1 and int(reps.iloc[0]["dispatch_sent"]) >= 1
+    db.delete_blind_spot_report(sub["report_id"])
+    db.delete_mobile_camera("MOB-Z2-001")
+    assert db.list_mobile_cameras().empty
+
+
+

@@ -40,6 +40,8 @@ from core.emergency_detector import EmergencyThresholds
 from core.face_engine import DEFAULT_COSINE_THRESHOLD, FaceRecognitionEngine
 from core.identity_manager import IdentityManager
 from core.identity_ui import render_identity_management_tab
+from core.mobile_field import MobileCrowdAnalyzer
+from core.mobile_ui import render_mobile_field_tab
 from core.people_counter import BidirectionalPeopleCounter, classify_density_level, encode_frames_h264
 from core.predictive_analytics import PredictiveCrowdAnalytics, train_and_evaluate_crowd_models
 from core.report_generator import generate_incident_pdf, generate_session_pdf
@@ -103,9 +105,15 @@ def get_identity_manager(_db: CrowdDatabase) -> IdentityManager:
     return mgr
 
 
+@st.cache_resource
+def get_mobile_analyzer() -> MobileCrowdAnalyzer:
+    return MobileCrowdAnalyzer()
+
+
 db = get_db()
 face_engine = get_face_engine(db)
 id_mgr = get_identity_manager(db)
+mobile_analyzer = get_mobile_analyzer()
 presets = get_venue_presets()
 
 
@@ -406,12 +414,29 @@ render_hero(
 )
 
 
+# Direct mobile-first mode when opened via https://crowdpulse-ai.cloud.run/?view=mobile
+_mob_param = str(st.query_params.get("view", "")).lower()
+if _mob_param == "mobile":
+    if st.button("🖥️ Switch to Full Command Center", key="mob_exit_full"):
+        st.query_params.clear()
+        st.rerun()
+    render_mobile_field_tab(
+        db=db,
+        coord_mgr=pipeline.coordinators or CoordinatorManager(db=db),
+        venue=venue,
+        analyzer=mobile_analyzer,
+        session_id=st.session_state["session_id"],
+    )
+    st.stop()
+
+
 # ---------------------------------------------------------------------------
 # Main Tabs
 # ---------------------------------------------------------------------------
-tab_live, tab_counter, tab_identity, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
+tab_live, tab_mobile, tab_counter, tab_identity, tab_safety, tab_pred, tab_route, tab_coord, tab_sim, tab_hist = st.tabs(
     [
         "📡 Live Command Center",
+        "📸 Mobile Field Camera",
         "👥 Face & People Counter",
         "🆔 Face Recognition & Identity Management",
         "🤖 Safety, Objects & AI Assistant",
@@ -426,10 +451,19 @@ tab_live, tab_counter, tab_identity, tab_safety, tab_pred, tab_route, tab_coord,
 # Pre-load cross-module alerts once per rerun for unified Command Center visibility
 _ab_pending_df = db.get_abandoned_object_alerts(status="PENDING_REVIEW", limit=40)
 _cam_offline_df = db.get_camera_health_events(only_unresolved=True, limit=40)
+_mob_cams_top = db.list_mobile_cameras(only_active=True)
+_mob_reps_top = db.list_blind_spot_reports(limit=10)
 _safety_score_top, _safety_lbl_top, _safety_col_top = compute_safety_score(last_res.summary["overall_risk"])
 
 # =========================== TAB 1: LIVE COMMAND CENTER ===========================
 with tab_live:
+    # Compact Mobile Blind-Spot Coverage indicator when citizens/coordinators submit field reports
+    if not _mob_cams_top.empty or not _mob_reps_top.empty:
+        _latest_rep_txt = ""
+        if not _mob_reps_top.empty:
+            _lr = _mob_reps_top.iloc[0]
+            _latest_rep_txt = f" • Latest: **{_lr['area_label']} ({_lr['zone_id']})** — {int(_lr['peak_count'])} pax ({float(_lr['density_ppm2']):.2f}/m², {_lr['safety_level']})"
+        st.info(f"📱 **Mobile Blind-Spot Coverage Active:** **{len(_mob_cams_top)}** registered mobile camera(s), **{len(_mob_reps_top)}** recent field report(s){_latest_rep_txt}. Open **📸 Mobile Field Camera** to add cameras or review feeds.")
     # Explicit data-source provenance & anonymous tracking pill
     mode_badge_col = "#F59E0B" if current_data_mode == "DEMO_MODE" else "#10B981"
     mode_badge_lbl = (
@@ -2256,6 +2290,17 @@ with tab_safety:
         pred_report=pred_report,
         data_mode=current_data_mode,
         closed_zones=st.session_state["closed_zones"],
+    )
+
+
+# =========================== TAB 10: MOBILE FIELD CAMERA ===========================
+with tab_mobile:
+    render_mobile_field_tab(
+        db=db,
+        coord_mgr=pipeline.coordinators or CoordinatorManager(db=db),
+        venue=venue,
+        analyzer=mobile_analyzer,
+        session_id=st.session_state["session_id"],
     )
 
 

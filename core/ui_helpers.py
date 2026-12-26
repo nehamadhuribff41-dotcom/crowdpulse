@@ -215,6 +215,45 @@ div[data-testid="stFormSubmitButton"] button {{
     color: #00E5FF !important;
     border: 1px solid rgba(0, 229, 255, 0.40) !important;
 }}
+
+/* Mobile-first responsive polish for citizens & coordinators on phones */
+@media (max-width: 768px) {{
+    .block-container {{
+        padding: 0.9rem 0.65rem 2.2rem 0.65rem !important;
+    }}
+    .cp-hero {{
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 10px;
+        padding: 14px 16px;
+    }}
+    .cp-hero h1 {{
+        font-size: 1.32rem !important;
+    }}
+    .cp-kpi {{
+        padding: 10px 12px;
+        margin-bottom: 6px;
+    }}
+    .cp-kpi-val {{
+        font-size: 1.15rem !important;
+    }}
+    .stTabs [data-baseweb="tab-list"] {{
+        overflow-x: auto !important;
+        flex-wrap: nowrap !important;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: thin;
+    }}
+    .stTabs [data-baseweb="tab"] {{
+        flex: 0 0 auto !important;
+        white-space: nowrap !important;
+        padding: 8px 12px !important;
+        font-size: 0.80rem !important;
+    }}
+    .stButton > button, .stDownloadButton > button {{
+        min-height: 44px !important;
+        font-size: 0.90rem !important;
+    }}
+}}
 </style>
 """
 

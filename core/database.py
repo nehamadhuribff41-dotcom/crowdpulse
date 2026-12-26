@@ -399,8 +399,49 @@ class CrowdDatabase:
                 CREATE INDEX IF NOT EXISTS idx_entry_exit_person ON entry_exit_logs(person_id, ts_iso);
                 CREATE INDEX IF NOT EXISTS idx_ee_person_id ON entry_exit_logs(person_id, event_id DESC);
                 CREATE INDEX IF NOT EXISTS idx_consent_person ON consent_records(person_id, consent_status);
+                CREATE TABLE IF NOT EXISTS mobile_cameras (
+                    cam_id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    area_description TEXT DEFAULT '',
+                    reporter_name TEXT DEFAULT 'Citizen Reporter',
+                    reporter_role TEXT DEFAULT 'CITIZEN',
+                    est_area_m2 REAL DEFAULT 25.0,
+                    lat REAL,
+                    lon REAL,
+                    stream_url TEXT DEFAULT '',
+                    active INTEGER DEFAULT 1,
+                    last_report_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS blind_spot_reports (
+                    report_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cam_id TEXT NOT NULL,
+                    zone_id TEXT NOT NULL,
+                    area_label TEXT NOT NULL,
+                    reporter_name TEXT DEFAULT 'Citizen Reporter',
+                    reporter_role TEXT DEFAULT 'CITIZEN',
+                    media_type TEXT NOT NULL,
+                    people_count INTEGER DEFAULT 0,
+                    peak_count INTEGER DEFAULT 0,
+                    frames_analyzed INTEGER DEFAULT 1,
+                    est_area_m2 REAL DEFAULT 25.0,
+                    density_ppm2 REAL DEFAULT 0.0,
+                    safety_score REAL DEFAULT 100.0,
+                    safety_level TEXT DEFAULT 'Safe',
+                    risk_flag TEXT DEFAULT 'NONE',
+                    note TEXT DEFAULT '',
+                    detector_backend TEXT DEFAULT 'opencv_hog',
+                    image_path TEXT DEFAULT '',
+                    dispatch_sent INTEGER DEFAULT 0,
+                    ts_iso TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_abandoned_status ON abandoned_object_alerts(status, detected_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_cam_health_status ON camera_health_events(camera_id, resolved, ts_iso DESC);
+                CREATE INDEX IF NOT EXISTS idx_blind_spot_zone_ts ON blind_spot_reports(zone_id, ts_iso DESC);
+                CREATE INDEX IF NOT EXISTS idx_mobile_cams_zone ON mobile_cameras(zone_id, active);
                 """
             )
 
@@ -2237,4 +2278,114 @@ class CrowdDatabase:
             return pd.DataFrame(columns=["timestamp", "category", "type", "location", "severity", "status", "data_mode", "summary"])
         df = pd.DataFrame(rows).sort_values("timestamp", ascending=False).head(limit).reset_index(drop=True)
         return df
+
+    # ------------------------------------------------------------------
+    # Mobile Field Cameras & Citizen/Coordinator Blind-Spot Reports
+    # ------------------------------------------------------------------
+    def upsert_mobile_camera(self, rec: dict[str, Any]) -> None:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mobile_cameras
+                (cam_id, label, zone_id, area_description, reporter_name, reporter_role,
+                 est_area_m2, lat, lon, stream_url, active, last_report_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cam_id) DO UPDATE SET
+                    label = excluded.label,
+                    zone_id = excluded.zone_id,
+                    area_description = excluded.area_description,
+                    reporter_name = excluded.reporter_name,
+                    reporter_role = excluded.reporter_role,
+                    est_area_m2 = excluded.est_area_m2,
+                    lat = excluded.lat,
+                    lon = excluded.lon,
+                    stream_url = excluded.stream_url,
+                    active = excluded.active
+                """,
+                (
+                    str(rec["cam_id"]),
+                    str(rec["label"]),
+                    str(rec["zone_id"]),
+                    str(rec.get("area_description", "")),
+                    str(rec.get("reporter_name", "Citizen Reporter")),
+                    str(rec.get("reporter_role", "CITIZEN")).upper(),
+                    float(rec.get("est_area_m2", 25.0)),
+                    rec.get("lat"),
+                    rec.get("lon"),
+                    str(rec.get("stream_url", "")),
+                    int(rec.get("active", 1)),
+                    rec.get("last_report_at"),
+                    rec.get("created_at", ts),
+                ),
+            )
+
+    def list_mobile_cameras(self, only_active: bool = True, zone_id: Optional[str] = None) -> pd.DataFrame:
+        sql = "SELECT * FROM mobile_cameras WHERE 1=1"
+        params: list[Any] = []
+        if only_active:
+            sql += " AND active = 1"
+        if zone_id and zone_id != "ALL":
+            sql += " AND zone_id = ?"
+            params.append(zone_id)
+        sql += " ORDER BY COALESCE(last_report_at, created_at) DESC"
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+    def delete_mobile_camera(self, cam_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM mobile_cameras WHERE cam_id = ?", (cam_id,))
+
+    def log_blind_spot_report(self, rec: dict[str, Any]) -> int:
+        ts = rec.get("ts_iso") or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO blind_spot_reports
+                (cam_id, zone_id, area_label, reporter_name, reporter_role, media_type,
+                 people_count, peak_count, frames_analyzed, est_area_m2, density_ppm2,
+                 safety_score, safety_level, risk_flag, note, detector_backend, image_path,
+                 dispatch_sent, ts_iso)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(rec["cam_id"]),
+                    str(rec["zone_id"]),
+                    str(rec["area_label"]),
+                    str(rec.get("reporter_name", "Anonymous Reporter")),
+                    str(rec.get("reporter_role", "CITIZEN")).upper(),
+                    str(rec["media_type"]),
+                    int(rec.get("people_count", 0)),
+                    int(rec.get("peak_count", 0)),
+                    int(rec.get("frames_analyzed", 1)),
+                    float(rec.get("est_area_m2", 25.0)),
+                    float(rec.get("density_ppm2", 0.0)),
+                    float(rec.get("safety_score", 100.0)),
+                    str(rec.get("safety_level", "Safe")),
+                    str(rec.get("risk_flag", "NONE")),
+                    str(rec.get("note", "")),
+                    str(rec.get("detector_backend", "opencv_hog_anon")),
+                    str(rec.get("image_path", "")),
+                    int(rec.get("dispatch_sent", 0)),
+                    ts,
+                ),
+            )
+            conn.execute("UPDATE mobile_cameras SET last_report_at = ? WHERE cam_id = ?", (ts, str(rec["cam_id"])))
+            return int(cur.lastrowid or 0)
+
+    def list_blind_spot_reports(self, zone_id: Optional[str] = None, limit: int = 50) -> pd.DataFrame:
+        sql = "SELECT * FROM blind_spot_reports WHERE 1=1"
+        params: list[Any] = []
+        if zone_id and zone_id != "ALL":
+            sql += " AND zone_id = ?"
+            params.append(zone_id)
+        sql += " ORDER BY report_id DESC LIMIT ?"
+        params.append(int(limit))
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+    def delete_blind_spot_report(self, report_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM blind_spot_reports WHERE report_id = ?", (int(report_id),))
+
 
