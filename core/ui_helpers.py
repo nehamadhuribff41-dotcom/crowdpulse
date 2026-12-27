@@ -73,7 +73,7 @@ div[data-testid="stFormSubmitButton"] button {{
 }}
 
 .block-container {{
-    padding-top: 1.4rem;
+    padding-top: 3.8rem;
     padding-bottom: 2.2rem;
     max-width: 1480px;
 }}
@@ -219,7 +219,7 @@ div[data-testid="stFormSubmitButton"] button {{
 /* Mobile-first responsive polish for citizens & coordinators on phones */
 @media (max-width: 768px) {{
     .block-container {{
-        padding: 0.9rem 0.65rem 2.2rem 0.65rem !important;
+        padding: 3.8rem 0.65rem 2.2rem 0.65rem !important;
     }}
     .cp-hero {{
         flex-direction: column;
@@ -260,7 +260,7 @@ div[data-testid="stFormSubmitButton"] button {{
         max-width: 100vw !important;
     }}
     .block-container {{
-        padding: 0.65rem 0.55rem 1.8rem 0.55rem !important;
+        padding: 3.8rem 0.55rem 1.8rem 0.55rem !important;
     }}
     .cp-hero {{
         padding: 12px 13px !important;
