@@ -404,6 +404,7 @@ def reverse_geocode_coords(lat: float, lon: float) -> Optional[str]:
 def _render_event_gps_button() -> None:
     """Browser GPS button that captures device coordinates WITHOUT reloading (preserves login session)."""
     html = """
+    <style>html,body{margin:0;padding:0;overflow:hidden;background:transparent;}</style>
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
       <button id="em-gps-btn"
         style="width:100%;padding:9px 12px;border-radius:8px;border:1px solid #00E5FF;
@@ -464,9 +465,9 @@ def _render_event_gps_button() -> None:
     </script>
     """
     if hasattr(st, "iframe"):
-        st.iframe(html, height=62)
+        st.iframe(html, height=72)
     else:
-        components.html(html, height=62)
+        components.html(html, height=72)
 
 
 def render_coordinator_login_panel(
@@ -585,7 +586,10 @@ def render_coordinator_login_panel(
                         type="primary",
                         width="stretch",
                     )
-            st.caption("Passwords are securely hashed with salted **PBKDF2-SHA256**. Note: on temporary Cloud Run SQLite storage, accounts reset when the server restarts or redeploys.")
+            if db.fs is not None and db.fs.is_enabled():
+                st.caption("☁️ **Cloud sync active** — Logins, events, cameras, `ntfy` topics & invites are permanently saved across updates and restarts. Passwords use salted **PBKDF2-SHA256**.")
+            else:
+                st.caption("Passwords are securely hashed with salted **PBKDF2-SHA256** (saved in local database).")
             if login_submitted:
                 lr = auth.login_with_password(email=pw_email, password=pw_pass)
                 if not lr["ok"]:

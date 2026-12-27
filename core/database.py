@@ -15,18 +15,69 @@ from typing import Any, Optional
 import pandas as pd
 
 from config.settings import DB_PATH
+from core.firestore_sync import FirestoreSync
 
 
 class CrowdDatabase:
-    """Thread-safe lightweight SQLite repository for CrowdPulse."""
+    """Thread-safe lightweight SQLite repository for CrowdPulse with optional Firestore sync."""
 
-    def __init__(self, db_path: Path | str = DB_PATH):
+    def __init__(self, db_path: Path | str = DB_PATH, enable_firestore: bool = True):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(str(self.db_path), timeout=15.0) as _conn:
             _conn.execute("PRAGMA journal_mode=WAL;")
             _conn.execute("PRAGMA synchronous=NORMAL;")
+        self.fs = FirestoreSync() if enable_firestore else None
+        self._suppress_fs_sync = False
         self.init_schema()
+        if self.fs is not None and self.fs.is_enabled():
+            self.pull_from_firestore()
+
+    def pull_from_firestore(self) -> dict[str, int]:
+        """Restore persisted coordinator logins, events, invites & devices from Firestore into SQLite."""
+        counts = {"coordinator_accounts": 0, "registered_events": 0, "event_invites": 0, "coordinators": 0}
+        if self.fs is None or not self.fs.is_enabled():
+            return counts
+        self._suppress_fs_sync = True
+        try:
+            for doc in self.fs.list_docs("coordinator_accounts"):
+                if doc.get("account_id") and doc.get("identifier"):
+                    self.upsert_coordinator_account(doc)
+                    counts["coordinator_accounts"] += 1
+            for doc in self.fs.list_docs("registered_events"):
+                if doc.get("event_id") and doc.get("event_name"):
+                    self.upsert_registered_event(doc)
+                    counts["registered_events"] += 1
+            for doc in self.fs.list_docs("event_invites"):
+                if doc.get("invite_code") and doc.get("event_id"):
+                    try:
+                        self.create_event_invite(doc)
+                    except Exception:
+                        with self._connect() as conn:
+                            conn.execute(
+                                "UPDATE event_invites SET uses = ?, active = ? WHERE invite_code = ?",
+                                (int(doc.get("uses", 0)), int(doc.get("active", 1)), str(doc["invite_code"]).upper()),
+                            )
+                    counts["event_invites"] += 1
+            for doc in self.fs.list_docs("coordinators"):
+                if doc.get("coordinator_id") and doc.get("name"):
+                    self.upsert_coordinator(doc)
+                    counts["coordinators"] += 1
+        except Exception:
+            pass
+        finally:
+            self._suppress_fs_sync = False
+        return counts
+
+    def _fs_push(self, collection: str, doc_id: str, record: dict[str, Any]) -> None:
+        if self._suppress_fs_sync or self.fs is None or not self.fs.is_enabled():
+            return
+        self.fs.upsert_doc(collection, doc_id, record)
+
+    def _fs_delete(self, collection: str, doc_id: str) -> None:
+        if self._suppress_fs_sync or self.fs is None or not self.fs.is_enabled():
+            return
+        self.fs.delete_doc(collection, doc_id)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
@@ -791,6 +842,25 @@ class CrowdDatabase:
                     rec["created_at"],
                 ),
             )
+        self._fs_push(
+            "coordinators",
+            str(rec["coordinator_id"]),
+            {
+                "coordinator_id": str(rec["coordinator_id"]),
+                "name": str(rec["name"]),
+                "role": str(rec["role"]),
+                "zone_id": str(rec["zone_id"]),
+                "device_label": str(rec["device_label"]),
+                "channel": str(rec["channel"]),
+                "endpoint": str(rec.get("endpoint", "")),
+                "pairing_code": str(rec["pairing_code"]),
+                "min_severity": str(rec.get("min_severity", "WARNING")),
+                "enabled": int(rec.get("enabled", 1)),
+                "status": str(rec.get("status", "STANDBY")),
+                "last_ping_at": rec.get("last_ping_at") or "",
+                "created_at": str(rec["created_at"]),
+            },
+        )
 
     def get_coordinator(self, coordinator_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -844,10 +914,14 @@ class CrowdDatabase:
                 "UPDATE coordinators SET enabled = ? WHERE coordinator_id = ?",
                 (1 if enabled else 0, coordinator_id),
             )
+        row = self.get_coordinator(coordinator_id)
+        if row:
+            self._fs_push("coordinators", str(coordinator_id), row)
 
     def delete_coordinator(self, coordinator_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM coordinators WHERE coordinator_id = ?", (coordinator_id,))
+        self._fs_delete("coordinators", str(coordinator_id))
 
     def log_device_dispatch(
         self,
@@ -1843,6 +1917,10 @@ class CrowdDatabase:
                     str(rec.get("status", "ACTIVE")).upper(),
                 ),
             )
+            conn.commit()
+        saved_ev = self.get_registered_event(str(rec["event_id"]))
+        if saved_ev:
+            self._fs_push("registered_events", str(rec["event_id"]), saved_ev)
 
     def get_registered_event(self, event_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -1872,6 +1950,10 @@ class CrowdDatabase:
         params = list(clean.values()) + [str(event_id)]
         with self._connect() as conn:
             conn.execute(f"UPDATE registered_events SET {cols} WHERE event_id = ?", params)
+            conn.commit()
+        saved_ev = self.get_registered_event(str(event_id))
+        if saved_ev:
+            self._fs_push("registered_events", str(event_id), saved_ev)
 
     def list_registered_events(self, only_active: bool = True) -> pd.DataFrame:
         where = "WHERE active = 1" if only_active else ""
@@ -1881,6 +1963,8 @@ class CrowdDatabase:
     def delete_registered_event(self, event_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM registered_events WHERE event_id = ?", (str(event_id),))
+            conn.commit()
+        self._fs_delete("registered_events", str(event_id))
 
     def match_event_by_gps(self, lat: float, lon: float) -> Optional[dict[str, Any]]:
         """Return nearest registered active event whose geofence radius contains (lat, lon), else None."""
@@ -1939,6 +2023,9 @@ class CrowdDatabase:
                 ),
             )
             conn.commit()
+        saved_acc = self.get_coordinator_account_by_identifier(clean_ident)
+        if saved_acc:
+            self._fs_push("coordinator_accounts", str(saved_acc["account_id"]), saved_acc)
 
     def get_coordinator_account_by_identifier(self, identifier: str) -> Optional[dict[str, Any]]:
         clean = str(identifier).strip().lower()
@@ -2008,6 +2095,7 @@ class CrowdDatabase:
 
     def create_event_invite(self, rec: dict[str, Any]) -> None:
         ts = rec.get("created_at") or datetime.now(timezone.utc).isoformat()
+        code = str(rec["invite_code"]).strip().upper()
         with self._connect() as conn:
             conn.execute(
                 """
@@ -2016,7 +2104,7 @@ class CrowdDatabase:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    str(rec["invite_code"]).upper(),
+                    code,
                     str(rec["event_id"]),
                     str(rec.get("role", "COORDINATOR")).upper(),
                     str(rec.get("created_by", "")),
@@ -2027,6 +2115,10 @@ class CrowdDatabase:
                     ts,
                 ),
             )
+            conn.commit()
+        saved_inv = self.get_event_invite(code)
+        if saved_inv:
+            self._fs_push("event_invites", code, saved_inv)
 
     def get_event_invite(self, invite_code: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -2047,15 +2139,25 @@ class CrowdDatabase:
             return pd.read_sql_query(sql, conn, params=params)
 
     def increment_invite_usage(self, invite_code: str) -> None:
+        code = str(invite_code).strip().upper()
         with self._connect() as conn:
             conn.execute(
                 "UPDATE event_invites SET uses = uses + 1 WHERE invite_code = ?",
-                (str(invite_code).strip().upper(),),
+                (code,),
             )
+            conn.commit()
+        saved_inv = self.get_event_invite(code)
+        if saved_inv:
+            self._fs_push("event_invites", code, saved_inv)
 
     def revoke_event_invite(self, invite_code: str) -> None:
+        code = str(invite_code).strip().upper()
         with self._connect() as conn:
             conn.execute(
                 "UPDATE event_invites SET active = 0 WHERE invite_code = ?",
-                (str(invite_code).strip().upper(),),
+                (code,),
             )
+            conn.commit()
+        saved_inv = self.get_event_invite(code)
+        if saved_inv:
+            self._fs_push("event_invites", code, saved_inv)

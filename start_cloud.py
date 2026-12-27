@@ -43,6 +43,8 @@ def main() -> None:
         "--server.headless=true",
         "--server.enableCORS=false",
         "--server.enableXsrfProtection=false",
+        "--server.fileWatcherType=none",
+        "--server.maxUploadSize=50",
         "--browser.gatherUsageStats=false",
     ]
     raise SystemExit(stcli.main())

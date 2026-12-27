@@ -1051,3 +1051,103 @@ def test_event_gps_to_coordinates_converter() -> None:
     assert abs(r_gmaps2["lon"] - 72.8777) < 1e-4
 
 
+def test_firestore_sync_restores_logins_events_invites_and_devices(tmp_path: Path) -> None:
+    from core.auth import CoordinatorAuthManager
+
+    class _FakeFirestore:
+        def __init__(self) -> None:
+            self.store: dict[str, dict[str, dict]] = {}
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def upsert_doc(self, collection: str, doc_id: str, record: dict) -> bool:
+            self.store.setdefault(collection, {})[str(doc_id)] = dict(record)
+            return True
+
+        def delete_doc(self, collection: str, doc_id: str) -> bool:
+            self.store.get(collection, {}).pop(str(doc_id), None)
+            return True
+
+        def list_docs(self, collection: str, page_size: int = 200) -> list[dict]:
+            return [dict(v) for v in self.store.get(collection, {}).values()]
+
+    fake_fs = _FakeFirestore()
+
+    # Instance 1 writes coordinator login, event, invite code, and alert device
+    db1 = CrowdDatabase(db_path=tmp_path / "inst1.db", enable_firestore=False)
+    db1.fs = fake_fs  # type: ignore[assignment]
+    auth1 = CoordinatorAuthManager(db=db1)
+
+    reg = auth1.register_with_password(
+        "persist@crowdpulse.org", "persistpass99", display_name="Persist Tester", ntfy_topic="cp-persist-test"
+    )
+    assert reg["ok"]
+    db1.upsert_registered_event(
+        {
+            "event_id": "EV-PERSIST-1",
+            "event_name": "Persisted Maha Festival",
+            "event_type": "Festival",
+            "location_label": "Charminar, Hyderabad",
+            "venue_id": "ev_EV-PERSIST-1",
+            "center_lat": 17.3616,
+            "center_lon": 78.4746,
+            "radius_m": 300.0,
+            "num_zones": 4,
+            "num_exits": 2,
+            "num_coordinators": 5,
+            "zones_json": [],
+            "exits_json": [],
+            "camera_feeds_json": [{"cam_id": "CAM-P1", "zone_id": "Z1", "stream_url": "rtsp://example/cam"}],
+            "ntfy_topic": "cp-persist-event",
+            "owner_account_id": reg["account"]["account_id"],
+        }
+    )
+    inv = auth1.create_invite("EV-PERSIST-1", created_by="persist@crowdpulse.org", max_uses=5)
+    db1.upsert_coordinator(
+        {
+            "coordinator_id": "COORD-P1",
+            "name": "Neha Field",
+            "role": "Zone Marshal",
+            "zone_id": "Z2",
+            "device_label": "Android Phone",
+            "channel": "NTFY",
+            "endpoint": "cp-persist-neha",
+            "pairing_code": "PAIR-1234",
+            "min_severity": "WARNING",
+            "enabled": 1,
+            "status": "ONLINE",
+            "last_ping_at": "2026-12-27T00:00:00Z",
+            "created_at": "2026-12-27T00:00:00Z",
+        }
+    )
+    assert len(fake_fs.store["coordinator_accounts"]) == 1
+    assert len(fake_fs.store["registered_events"]) == 1
+    assert len(fake_fs.store["event_invites"]) == 1
+    assert len(fake_fs.store["coordinators"]) == 1
+
+    # Instance 2 simulates a fresh Cloud Run container after redeploy (brand-new empty SQLite)
+    db2 = CrowdDatabase(db_path=tmp_path / "inst2.db", enable_firestore=False)
+    db2.fs = fake_fs  # type: ignore[assignment]
+    restored = db2.pull_from_firestore()
+    assert restored == {
+        "coordinator_accounts": 1,
+        "registered_events": 1,
+        "event_invites": 1,
+        "coordinators": 1,
+    }
+    auth2 = CoordinatorAuthManager(db=db2)
+    login_ok = auth2.login_with_password("persist@crowdpulse.org", "persistpass99")
+    assert login_ok["ok"] and login_ok["account"]["display_name"] == "Persist Tester"
+    ev2 = db2.get_registered_event("EV-PERSIST-1")
+    assert ev2 is not None and ev2["event_name"] == "Persisted Maha Festival"
+    assert ev2["ntfy_topic"] == "cp-persist-event"
+    assert auth2.validate_invite_code(inv["invite_code"])["ok"]
+    coords2 = db2.list_coordinators()
+    assert not coords2.empty and "COORD-P1" in set(coords2["coordinator_id"])
+
+    # Deletes propagate cleanly to Firestore too
+    db2.delete_registered_event("EV-PERSIST-1")
+    db2.delete_coordinator("COORD-P1")
+    assert "EV-PERSIST-1" not in fake_fs.store.get("registered_events", {})
+    assert "COORD-P1" not in fake_fs.store.get("coordinators", {})

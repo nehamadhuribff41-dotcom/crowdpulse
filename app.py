@@ -476,7 +476,7 @@ def _step_simulation(steps: int = 1, log_interval_sec: float = 2.0) -> FrameAnal
 
 # Warm-start so dashboard is never blank on first load
 if st.session_state["last_result"] is None:
-    _step_simulation(steps=6)
+    _step_simulation(steps=3)
 
 last_res: FrameAnalysisResult = st.session_state["last_result"]
 _locs_top = db.list_locations()
@@ -702,9 +702,9 @@ with tab_live:
         btn_step = ctrl_col2.button("⏭ Step Frame", width="stretch", key="cc_step_btn")
         _refresh_sec = ctrl_col3.select_slider(
             "Refresh Rate",
-            options=[1.5, 2.0, 3.0, 5.0],
-            value=2.0,
-            format_func=lambda x: f"{x:.1f}s",
+            options=[4.0, 6.0, 10.0, 15.0],
+            value=6.0,
+            format_func=lambda x: f"{x:.0f}s",
             key="cc_refresh_sec",
         )
         ctrl_col4.caption("Zone feeds, KPIs, heatmap, risk bars, and the Zone Telemetry table update live automatically while the site is open.")
@@ -843,7 +843,7 @@ with tab_live:
     @st.fragment(run_every=_refresh_sec if (source_mode == "Live Simulated CCTV" and _auto_live) else None)
     def _render_live_command_panel() -> None:
         if source_mode == "Live Simulated CCTV" and _auto_live:
-            cur_res = _step_simulation(steps=1, log_interval_sec=4.0)
+            cur_res = _step_simulation(steps=1, log_interval_sec=15.0)
         else:
             cur_res = st.session_state["last_result"]
 
@@ -1025,7 +1025,12 @@ with tab_live:
             else:
                 feed_bgr = cur_res.annotated_bgr
                 feed_cap = f"Live Crowd View • Overall Status: {cur_res.summary['risk_level']} ({scope_risk:.0f}/100)"
-            st.image(cv2.cvtColor(feed_bgr, cv2.COLOR_BGR2RGB), caption=feed_cap, width="stretch")
+            if feed_bgr.shape[1] > 720:
+                _fh, _fw = feed_bgr.shape[:2]
+                feed_disp = cv2.resize(feed_bgr, (720, int(round(_fh * 720.0 / _fw))), interpolation=cv2.INTER_AREA)
+            else:
+                feed_disp = feed_bgr
+            st.image(cv2.cvtColor(feed_disp, cv2.COLOR_BGR2RGB), caption=feed_cap, width="stretch")
 
         with col_heat:
             st.plotly_chart(

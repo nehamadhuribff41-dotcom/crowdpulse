@@ -254,6 +254,40 @@ div[data-testid="stFormSubmitButton"] button {{
         font-size: 0.90rem !important;
     }}
 }}
+@media (max-width: 640px) {{
+    html, body, .stApp, .main {{
+        overflow-x: hidden !important;
+        max-width: 100vw !important;
+    }}
+    .block-container {{
+        padding: 0.65rem 0.55rem 1.8rem 0.55rem !important;
+    }}
+    .cp-hero {{
+        padding: 12px 13px !important;
+        border-radius: 11px !important;
+    }}
+    .cp-hero-title {{
+        font-size: 1.18rem !important;
+        line-height: 1.25 !important;
+    }}
+    .cp-hero-sub {{
+        font-size: 0.78rem !important;
+    }}
+    .cp-kpi {{
+        padding: 9px 10px !important;
+    }}
+    .cp-kpi-val {{
+        font-size: 1.05rem !important;
+    }}
+    div[data-testid="stFormSubmitButton"] button,
+    .stButton > button {{
+        width: 100% !important;
+        min-height: 44px !important;
+    }}
+    iframe {{
+        max-width: 100% !important;
+    }}
+}}
 </style>
 """
 
