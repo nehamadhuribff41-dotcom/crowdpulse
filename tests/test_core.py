@@ -1023,3 +1023,31 @@ def test_ai_chat_simulation_video_player() -> None:
     html = build_heatmap_player_html(sres, player_id="test_p1")
     assert "data:image/jpeg;base64," in html and "Pause" in html and "test_p1_scrub" in html
 
+
+def test_event_gps_to_coordinates_converter() -> None:
+    from core.event_manager import geocode_location_to_coords
+
+    # Empty input rejected
+    assert not geocode_location_to_coords("")["ok"]
+
+    # Direct lat, lon coordinate pair (zero external dependency)
+    r_direct = geocode_location_to_coords("17.3616, 78.4747")
+    assert r_direct["ok"] is True
+    assert abs(r_direct["lat"] - 17.3616) < 1e-4
+    assert abs(r_direct["lon"] - 78.4747) < 1e-4
+    assert r_direct["source"] == "Direct Coordinates"
+
+    # Google Maps @lat,lon URL
+    r_gmaps1 = geocode_location_to_coords("https://www.google.com/maps/@13.6288,79.4192,17z")
+    assert r_gmaps1["ok"] is True
+    assert abs(r_gmaps1["lat"] - 13.6288) < 1e-4
+    assert abs(r_gmaps1["lon"] - 79.4192) < 1e-4
+    assert r_gmaps1["source"] == "Google Maps URL"
+
+    # Google Maps ?q=lat,lon URL
+    r_gmaps2 = geocode_location_to_coords("https://maps.google.com/?q=19.0760,72.8777")
+    assert r_gmaps2["ok"] is True
+    assert abs(r_gmaps2["lat"] - 19.0760) < 1e-4
+    assert abs(r_gmaps2["lon"] - 72.8777) < 1e-4
+
+

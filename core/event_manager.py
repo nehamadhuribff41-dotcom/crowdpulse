@@ -5,7 +5,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import math
+import re
 from typing import Any, Optional
+import urllib.parse
+import urllib.request
 import uuid
 
 import pandas as pd
@@ -322,7 +325,148 @@ def render_gps_geofence_map(lat: float, lon: float, radius_m: float, event_name:
       }}
     </script>
     """
-    components.html(html, height=272)
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=272)
+    else:
+        components.html(html, height=272)
+
+
+_COORDS_PAIR_RE = re.compile(r"(-?\d{1,2}\.\d+)\s*[,; ]\s*(-?\d{1,3}\.\d+)")
+_GMAPS_AT_RE = re.compile(r"@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)")
+_GMAPS_Q_RE = re.compile(r"[?&](?:q|query|ll)=(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)")
+
+
+def _valid_lat_lon(lat: float, lon: float) -> bool:
+    return -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+
+
+def geocode_location_to_coords(query: str) -> dict[str, Any]:
+    """Convert a place name, address, Google Maps URL, or 'lat, lon' string into GPS coordinates."""
+    raw = str(query or "").strip()
+    if not raw:
+        return {"ok": False, "error": "Enter a venue name, address, Google Maps link, or coordinates."}
+
+    # 1. Google Maps URL (@lat,lon or ?q=lat,lon)
+    for rx in (_GMAPS_AT_RE, _GMAPS_Q_RE):
+        m = rx.search(raw)
+        if m:
+            lat, lon = float(m.group(1)), float(m.group(2))
+            if _valid_lat_lon(lat, lon):
+                label = reverse_geocode_coords(lat, lon) or f"{lat:.6f}, {lon:.6f}"
+                return {"ok": True, "lat": lat, "lon": lon, "label": label, "source": "Google Maps URL"}
+
+    # 2. Direct coordinate pair (e.g., "17.385044, 78.486671")
+    m_pair = _COORDS_PAIR_RE.fullmatch(raw)
+    if m_pair:
+        lat, lon = float(m_pair.group(1)), float(m_pair.group(2))
+        if _valid_lat_lon(lat, lon):
+            label = reverse_geocode_coords(lat, lon) or f"{lat:.6f}, {lon:.6f}"
+            return {"ok": True, "lat": lat, "lon": lon, "label": label, "source": "Direct Coordinates"}
+
+    # 3. Free OpenStreetMap Nominatim place/address lookup (zero API key required)
+    url = (
+        "https://nominatim.openstreetmap.org/search?"
+        + urllib.parse.urlencode({"q": raw, "format": "json", "limit": 1, "addressdetails": 0})
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "CrowdPulse-EventManager/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not data:
+            return {
+                "ok": False,
+                "error": f"No GPS match found for `{raw}`. Try adding city/state (e.g., `Charminar, Hyderabad`) or paste a Google Maps link.",
+            }
+        lat = float(data[0]["lat"])
+        lon = float(data[0]["lon"])
+        disp = str(data[0].get("display_name", raw))
+        return {"ok": True, "lat": lat, "lon": lon, "label": disp, "source": "OpenStreetMap GPS Lookup"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Location lookup unavailable ({exc}). Paste a Google Maps link or `lat, lon` directly."}
+
+
+def reverse_geocode_coords(lat: float, lon: float) -> Optional[str]:
+    """Best-effort reverse lookup converting (lat, lon) into a readable place address."""
+    url = (
+        "https://nominatim.openstreetmap.org/reverse?"
+        + urllib.parse.urlencode({"lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "format": "json", "zoom": 16})
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "CrowdPulse-EventManager/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        name = str(data.get("display_name", "")).strip()
+        return name or None
+    except Exception:
+        return None
+
+
+def _render_event_gps_button() -> None:
+    """Browser GPS button that captures device coordinates WITHOUT reloading (preserves login session)."""
+    html = """
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+      <button id="em-gps-btn"
+        style="width:100%;padding:9px 12px;border-radius:8px;border:1px solid #00E5FF;
+               background:linear-gradient(135deg,rgba(0,229,255,0.20),rgba(59,130,246,0.20));
+               color:#F8FAFC;font-size:13px;font-weight:700;cursor:pointer;">
+        📡 Use My Current GPS
+      </button>
+      <div id="em-gps-msg" style="font-size:11px;color:#10B981;margin-top:3px;min-height:14px;word-break:break-all;"></div>
+    </div>
+    <script>
+      const btn = document.getElementById('em-gps-btn');
+      const msg = document.getElementById('em-gps-msg');
+      function tryFillParentInput(val) {
+        try {
+          const doc = window.parent.document;
+          const inputs = doc.querySelectorAll('input[type="text"]');
+          for (const inp of inputs) {
+            const ph = (inp.getAttribute('placeholder') || '').toLowerCase();
+            if (ph.includes('charminar') || ph.includes('google maps')) {
+              const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype, 'value').set;
+              setter.call(inp, val);
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              inp.dispatchEvent(new Event('change', { bubbles: true }));
+              return true;
+            }
+          }
+        } catch (e) {}
+        return false;
+      }
+      btn.addEventListener('click', () => {
+        if (!navigator.geolocation) {
+          msg.style.color = '#F59E0B';
+          msg.textContent = 'GPS not supported here.';
+          return;
+        }
+        btn.textContent = '⏳ Reading GPS...';
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const lat = pos.coords.latitude.toFixed(6);
+            const lon = pos.coords.longitude.toFixed(6);
+            const pair = lat + ', ' + lon;
+            const filled = tryFillParentInput(pair);
+            try { navigator.clipboard && navigator.clipboard.writeText(pair); } catch (e) {}
+            btn.textContent = '✅ GPS Ready';
+            msg.style.color = '#10B981';
+            msg.textContent = filled
+              ? ('Filled ' + pair + ' — click Get Coordinates!')
+              : ('GPS: ' + pair + ' (copied — paste & click Get Coordinates)');
+          },
+          (err) => {
+            btn.textContent = '📡 Try GPS Again';
+            msg.style.color = '#F59E0B';
+            msg.textContent = 'GPS: ' + (err.message || 'permission denied');
+          },
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
+        );
+      });
+    </script>
+    """
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=62)
+    else:
+        components.html(html, height=62)
 
 
 def render_coordinator_login_panel(
@@ -536,16 +680,95 @@ def render_event_manager_tab(
 
     # ================= TAB A: CREATE NEW EVENT =================
     with ev_tab_create:
+        # Ingest live browser GPS coordinates returned via URL query params (?ev_lat=...&ev_lon=...)
+        _q_lat = st.query_params.get("ev_lat")
+        _q_lon = st.query_params.get("ev_lon")
+        if _q_lat is not None and _q_lon is not None:
+            try:
+                _glat, _glon = float(str(_q_lat)), float(str(_q_lon))
+                if _valid_lat_lon(_glat, _glon):
+                    st.session_state["em_gps_lat"] = _glat
+                    st.session_state["em_gps_lon"] = _glon
+                    _addr = reverse_geocode_coords(_glat, _glon)
+                    st.session_state["em_gps_label"] = _addr or f"{_glat:.6f}, {_glon:.6f}"
+                    st.session_state["em_gps_source"] = "Device GPS"
+                    st.session_state["em_gps_ver"] = int(st.session_state.get("em_gps_ver", 0)) + 1
+                    st.session_state["em_city_sel_last"] = "Custom GPS"
+            except ValueError:
+                pass
+            st.query_params.pop("ev_lat", None)
+            st.query_params.pop("ev_lon", None)
+
+        _gps_ver = int(st.session_state.get("em_gps_ver", 0))
+        _default_loc = str(st.session_state.get("em_gps_label", ""))
+
         c1, c2, c3 = st.columns([1.4, 1.0, 1.0])
         ev_name = c1.text_input("Event Name *", placeholder="e.g. Ganesh Chaturthi Main Procession", key="em_name")
         ev_type = c2.selectbox("Event Type", EVENT_TYPES, index=0, key="em_type")
-        ev_loc = c3.text_input("Location / Venue Address *", placeholder="e.g. Tank Bund Plaza, Hyderabad", key="em_loc")
+        ev_loc = c3.text_input(
+            "Location / Venue Address *",
+            value=_default_loc,
+            placeholder="e.g. Tank Bund Plaza, Hyderabad",
+            key=f"em_loc_{_gps_ver}",
+        )
+
+        # ---- GPS → Coordinates Converter Bar ----
+        st.markdown("**📍 Get GPS Coordinates Automatically**")
+        gb1, gb2, gb3 = st.columns([1.05, 1.95, 0.9])
+        with gb1:
+            _render_event_gps_button()
+        with gb2:
+            gps_lookup_q = st.text_input(
+                "Place Name, Address, or Google Maps Link",
+                placeholder="e.g. Charminar, Hyderabad — or paste a Google Maps URL",
+                label_visibility="collapsed",
+                key="em_gps_lookup_q",
+            )
+        with gb3:
+            if st.button("🔎 Get Coordinates", type="primary", width="stretch", key="em_gps_lookup_btn"):
+                _q_use = gps_lookup_q.strip() or ev_loc.strip()
+                with st.spinner("Converting location to GPS coordinates..."):
+                    _geo = geocode_location_to_coords(_q_use)
+                if not _geo["ok"]:
+                    st.error(_geo["error"])
+                else:
+                    st.session_state["em_gps_lat"] = float(_geo["lat"])
+                    st.session_state["em_gps_lon"] = float(_geo["lon"])
+                    st.session_state["em_gps_label"] = str(_geo["label"])
+                    st.session_state["em_gps_source"] = str(_geo["source"])
+                    st.session_state["em_gps_ver"] = _gps_ver + 1
+                    st.session_state["em_city_sel_last"] = "Custom GPS"
+                    st.rerun()
+
+        if st.session_state.get("em_gps_source"):
+            st.success(
+                f"✅ **{st.session_state['em_gps_source']}:** "
+                f"`{float(st.session_state['em_gps_lat']):.6f}, {float(st.session_state['em_gps_lon']):.6f}` "
+                f"— {str(st.session_state.get('em_gps_label', ''))[:90]}"
+            )
 
         g1, g2, g3, g4 = st.columns([1.1, 0.9, 0.9, 0.9])
-        city_pick = g1.selectbox("Quick GPS City Preset", list(CITY_PRESETS.keys()), index=1, key="em_city")
+        _city_keys = list(CITY_PRESETS.keys())
+        _city_default_idx = 0 if st.session_state.get("em_gps_source") else 1
+        city_pick = g1.selectbox("Quick GPS City Preset", _city_keys, index=_city_default_idx, key=f"em_city_{_gps_ver}")
+        # Only overwrite GPS coordinates when the user actively selects a different city preset
+        _last_city = st.session_state.get("em_city_sel_last")
+        if _last_city is not None and _last_city != city_pick and city_pick != "Custom GPS":
+            c_lat, c_lon = CITY_PRESETS[city_pick]
+            st.session_state["em_gps_lat"] = float(c_lat)
+            st.session_state["em_gps_lon"] = float(c_lon)
+            st.session_state["em_gps_source"] = ""
+            st.session_state["em_gps_ver"] = _gps_ver + 1
+            _gps_ver += 1
+        st.session_state["em_city_sel_last"] = city_pick
+
         def_lat, def_lon = CITY_PRESETS[city_pick]
-        ev_lat = g2.number_input("Center Latitude", value=float(def_lat), format="%.6f", key=f"em_lat_{city_pick}")
-        ev_lon = g3.number_input("Center Longitude", value=float(def_lon), format="%.6f", key=f"em_lon_{city_pick}")
+        _use_lat = float(st.session_state.get("em_gps_lat", def_lat))
+        _use_lon = float(st.session_state.get("em_gps_lon", def_lon))
+        ev_lat = g2.number_input("Center Latitude", value=_use_lat, format="%.6f", key=f"em_lat_{_gps_ver}")
+        ev_lon = g3.number_input("Center Longitude", value=_use_lon, format="%.6f", key=f"em_lon_{_gps_ver}")
+        st.session_state["em_gps_lat"] = float(ev_lat)
+        st.session_state["em_gps_lon"] = float(ev_lon)
         ev_rad = g4.number_input("GPS Geofence Radius (m)", min_value=50, max_value=5000, value=350, step=25, key="em_rad")
 
         p1, p2, p3, p4 = st.columns(4)
